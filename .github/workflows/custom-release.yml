@@ -131,7 +131,7 @@ jobs:
         with:
           target: x86_64-unknown-linux-musl
           gui: false
-          pnpm: false
+          pnpm: true
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
         with:
@@ -144,13 +144,23 @@ jobs:
           cargo build --release --locked \
             --target x86_64-unknown-linux-musl \
             --package easytier --features jemalloc
+      - name: Build Web Embed
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            --target x86_64-unknown-linux-musl \
+            --package easytier-web --features embed
+          mv target/x86_64-unknown-linux-musl/release/easytier-web \
+            target/x86_64-unknown-linux-musl/release/easytier-web-embed
       - name: Package Linux artifacts
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release-assets stage-linux docker-context/easytier-linux-x86_64
           cp target/x86_64-unknown-linux-musl/release/easytier-{core,cli} stage-linux/
-          cp stage-linux/easytier-{core,cli} docker-context/easytier-linux-x86_64/
+          cp target/x86_64-unknown-linux-musl/release/easytier-web-embed stage-linux/
+          cp stage-linux/easytier-{core,cli,web-embed} docker-context/easytier-linux-x86_64/
           printf '%s\n' "${{ needs.meta.outputs.source_sha }}" > stage-linux/SOURCE_COMMIT.txt
           tar -C stage-linux -czf "release-assets/easytier-linux-x86_64-${{ needs.meta.outputs.version }}.tar.gz" .
           cp .github/workflows/Dockerfile docker-context/Dockerfile
