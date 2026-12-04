@@ -152,6 +152,14 @@ jobs:
           path: upstream
           fetch-depth: 1
           persist-credentials: false
+      - name: Apply self-hosted API host selector
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp easytier-web/frontend/src/components/Login.vue upstream/easytier-web/frontend/src/components/Login.vue
+          cp easytier-web/frontend/src/modules/api-host.ts upstream/easytier-web/frontend/src/modules/api-host.ts
+          cp easytier-web/frontend-lib/src/locales/en.yaml upstream/easytier-web/frontend-lib/src/locales/en.yaml
+          cp easytier-web/frontend-lib/src/locales/cn.yaml upstream/easytier-web/frontend-lib/src/locales/cn.yaml
       - name: Setup upstream Web Rust target
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
