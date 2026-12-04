@@ -428,6 +428,7 @@ web:
     back_to_login: 返回登录
     login: 登录
     sso_login: "SSO 登录"
+    api_host: API主机
 
   register:
     title: 注册
