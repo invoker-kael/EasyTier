@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { Card, InputText, Password, Button } from 'primevue';
+import { computed, onMounted, ref, watch } from 'vue';
+import { Card, InputText, Password, Button, AutoComplete } from 'primevue';
 import { useRouter } from 'vue-router';
 import { useToast } from 'primevue/usetoast';
 import { I18nUtils } from 'easytier-frontend-lib';
-import { getApiBase } from "../modules/api-host"
+import { getInitialApiHost, cleanAndLoadApiHosts, saveApiHost } from "../modules/api-host";
 import { useI18n } from 'vue-i18n'
 import ApiClient, { Credential, RegisterData } from '../modules/api';
 
@@ -14,7 +14,8 @@ defineProps<{
     isRegistering: boolean;
 }>();
 
-const api = computed<ApiClient>(() => new ApiClient(getApiBase()));
+const apiHost = ref<string>(getInitialApiHost());
+const api = computed<ApiClient>(() => new ApiClient(apiHost.value));
 const router = useRouter();
 const toast = useToast();
 
@@ -25,8 +26,16 @@ const registerPassword = ref('');
 const captcha = ref('');
 const captchaSrc = computed(() => api.value.captcha_url());
 
+const apiHostSuggestions = ref<string[]>([]);
+const apiHostSearch = (event: { query: string }) => {
+    const savedHosts = cleanAndLoadApiHosts().map(host => host.value);
+    const candidates = [getInitialApiHost(), ...savedHosts];
+    if (event.query && !candidates.includes(event.query)) candidates.unshift(event.query);
+    apiHostSuggestions.value = [...new Set(candidates)];
+};
+
 const onSubmit = async () => {
-    // Add your login logic here
+    saveApiHost(apiHost.value);
     const credential: Credential = { username: username.value, password: password.value, };
     let ret = await api.value?.login(credential);
     if (ret.success) {
@@ -37,6 +46,7 @@ const onSubmit = async () => {
 };
 
 const onRegister = async () => {
+    saveApiHost(apiHost.value);
     const credential: Credential = { username: registerUsername.value, password: registerPassword.value };
     const registerReq: RegisterData = { credentials: credential, captcha: captcha.value };
     let ret = await api.value?.register(registerReq);
@@ -49,18 +59,32 @@ const onRegister = async () => {
 };
 
 const oidcEnabled = ref(false);
+let oidcCheckRequestId = 0;
 
 const checkOidcConfig = async () => {
-    oidcEnabled.value = (await api.value.getOidcConfig()).enabled;
+    const host = apiHost.value;
+    const requestId = ++oidcCheckRequestId;
+    oidcEnabled.value = false;
+    try {
+        const enabled = (await new ApiClient(host).getOidcConfig()).enabled;
+        if (apiHost.value === host && requestId === oidcCheckRequestId) {
+            oidcEnabled.value = enabled;
+        }
+    } catch {
+        if (apiHost.value === host && requestId === oidcCheckRequestId) {
+            oidcEnabled.value = false;
+        }
+    }
 };
 
+watch(apiHost, () => { void checkOidcConfig(); });
+
 const onSsoLogin = () => {
+    saveApiHost(apiHost.value);
     window.location.href = api.value.oidcLoginUrl();
 };
 
-onMounted(async () => {
-    await checkOidcConfig();
-});
+onMounted(() => { void checkOidcConfig(); });
 
 </script>
 
@@ -73,6 +97,11 @@ onMounted(async () => {
                 </h2>
             </template>
             <template #content>
+                <div class="p-field mb-4">
+                    <label for="api-host" class="block text-sm font-medium">{{ t('web.login.api_host') }}</label>
+                    <AutoComplete id="api-host" v-model="apiHost" dropdown :suggestions="apiHostSuggestions"
+                        @complete="apiHostSearch" class="w-full" />
+                </div>
                 <form v-if="!isRegistering" @submit.prevent="onSubmit" class="space-y-4">
                     <div class="p-field">
                         <label for="username" class="block text-sm font-medium">{{ t('web.login.username') }}</label>
@@ -87,7 +116,7 @@ onMounted(async () => {
                     </div>
                     <div class="flex items-center justify-between">
                         <Button :label="t('web.login.register')" type="button" class="w-full"
-                            @click="$router.replace({ name: 'register' })" severity="secondary" />
+                            @click="saveApiHost(apiHost); $router.replace({ name: 'register' })" severity="secondary" />
                     </div>
                     <div v-if="oidcEnabled" class="flex items-center justify-between">
                         <Button :label="t('web.login.sso_login')" type="button" class="w-full" severity="info"
@@ -117,7 +146,7 @@ onMounted(async () => {
                     </div>
                     <div class="flex items-center justify-between">
                         <Button :label="t('web.login.back_to_login')" type="button" class="w-full"
-                            @click="$router.replace({ name: 'login' })" severity="secondary" />
+                            @click="saveApiHost(apiHost); $router.replace({ name: 'login' })" severity="secondary" />
                     </div>
                 </form>
 
