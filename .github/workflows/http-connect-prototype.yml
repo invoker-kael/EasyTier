@@ -1,0 +1,30 @@
+name: HTTP CONNECT prototype checks
+on:
+  push:
+    branches: [feature/http-connect-peer]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: http-connect-prototype-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/prepare-build
+        with:
+          gui: false
+          pnpm: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - run: cargo test -p easytier-core --locked --lib connectivity::manual::http_proxy::tests
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/prepare-pnpm
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          build-filter: easytier-frontend-lib
+      - run: pnpm --filter easytier-frontend-lib test:config-ui
