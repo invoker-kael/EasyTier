@@ -8,6 +8,7 @@ const props = defineProps<{
     placeholder?: string
     defaultUrl?: string
     allowHttpProxy?: boolean
+    proxyNames?: string[]
 }>()
 
 const list = defineModel<string[]>({ required: true })
@@ -24,7 +25,7 @@ const removeUrl = (index: number) => {
 <template>
     <div class="flex flex-col gap-y-2 w-full">
         <div v-for="(_, index) in list" :key="index" class="flex gap-2 items-center w-full">
-            <UrlInput v-model="list[index]" :protos="protos" :placeholder="placeholder" :allow-http-proxy="allowHttpProxy">
+            <UrlInput v-model="list[index]" :protos="protos" :placeholder="placeholder" :allow-http-proxy="allowHttpProxy" :proxy-names="proxyNames">
                 <template #actions>
                     <Button icon="pi pi-trash" severity="danger" text rounded @click="removeUrl(index)" />
                 </template>

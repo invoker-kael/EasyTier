@@ -27,3 +27,23 @@ describe('HTTP CONNECT peer configuration', () => {
       .toMatchObject({ uri: direct, peer_public_key: 'example-pinned-key' })
   })
 })
+ 
+describe('named upstream proxy profiles', () => {
+  it('round trips profiles and preserves the peer key when switching transport', () => {
+    const uri = direct + '?upstream_proxy=relay-1'
+    const config = {
+      ...DEFAULT_NETWORK_CONFIG(),
+      upstream_proxy: [{ name: 'relay-1', server: 'proxy.example.com', port: 8080, headers: { 'X-Example': 'example-value' } }],
+      peer_urls: [uri],
+      peers: [{ uri: direct, peer_public_key: 'example-pinned-key' }],
+    }
+    const backend = toBackendNetworkConfig(config)
+    expect(backend.upstream_proxy).toEqual(config.upstream_proxy)
+    expect(backend.peers?.[0]).toMatchObject({ uri, peer_public_key: 'example-pinned-key' })
+    const restored = normalizeNetworkConfig(backend)
+    expect(restored.upstream_proxy).toEqual(config.upstream_proxy)
+    expect(restored.peer_urls).toEqual([uri])
+    restored.peer_urls = [direct]
+    expect(toBackendNetworkConfig(restored).peers?.[0]).toMatchObject({ uri: direct, peer_public_key: 'example-pinned-key' })
+  })
+})

@@ -1,26 +1,28 @@
-# Experimental per-peer HTTP CONNECT
+# Experimental HTTP CONNECT upstream profiles
 
-This feature is opt-in, for an authorized ordinary HTTP forward proxy that permits CONNECT to the configured EasyTier TCP listener. It does not change the virtual network, subnet advertisements, authentication, or encryption settings. The receiving EasyTier peer does not require the feature.
-
-## GUI
-
-Under Initial nodes, select TCP and enter the EasyTier peer host and port. Fill the optional HTTP CONNECT upstream proxy field. The same shared frontend component serves the Web and Tauri GUI. Leave the field empty to use the existing direct connection.
+Configure an authorized HTTP forward proxy under Initial nodes, create a named profile, then select it on a TCP peer. The same shared form is used by Web and Tauri (including Android). The receiver continues to use the normal EasyTier TCP listener.
 
 ## TOML
 
 ```toml
+[[upstream_proxy]]
+name = "relay-1"
+server = "proxy.example.com"
+port = 8080
+
+[upstream_proxy.headers]
+X-Example = "example-value"
+
 [[peer]]
-uri = "tcp://home.example.com:11010?http_proxy=http%3A%2F%2Fproxy.example.com%3A8080"
+uri = "tcp://home.example.com:11010?upstream_proxy=relay-1"
 ```
 
-The proxy URL is percent-encoded as the value of the `http_proxy` query parameter. It is not a new listener protocol. Never put credentials or sensitive HTTP headers into the peer URI, since peer URLs are shown in diagnostics.
+One profile can be reused for multiple TCP peers. The URI carries only a profile name, not header values. Existing `?http_proxy=http%3A%2F%2Fproxy.example.com%3A8080` URLs remain supported, without custom headers.
 
-The initial implementation supports plain HTTP/1.0 or HTTP/1.1 CONNECT and a normal Host header. TLS to the proxy, authentication/custom headers, automatic bandwidth-based selection, and SOCKS5 are not implemented. A failed proxy connection does not silently fall back to direct for this peer URI. Other existing peers and automatic P2P paths remain unchanged; disable or isolate those only when deliberately testing the proxied path. Do not use an unapproved proxy.
+The prototype uses plain HTTP CONNECT. Host is generated from the target authority; overriding Host or HTTP framing headers is rejected. Header values are masked in the form and redacted in Debug and redacted TOML output, but normal config and management API storage contain the actual values. Use only trusted authorized proxies, protect config files and management access, and avoid publishing config exports. Do not rely on plaintext HTTP for confidential proxy authentication.
+
+A failed proxy connection does not silently fall back to direct for that peer. Other peers and automatic P2P paths remain unchanged. No TLS-to-proxy, SOCKS5, TCP Fast Open, automatic throughput-based routing, or hot-reload of proxy profiles yet. Restart the affected instance after changing a profile. A successful CONNECT handshake does not prove a bandwidth improvement.
 
 ## Validation
 
-`cargo test -p easytier-core --locked connectivity::manual::http_proxy::tests`
-
-`pnpm --filter easytier-frontend-lib build`
-
-Run compilation in GitHub Actions. Validate Android VPN socket protection, Docker and Android builds, peer UI round-tripping, and end-to-end traffic with a controlled forward proxy before merging or releasing. A successful HTTP CONNECT handshake is not proof of bandwidth improvement.
+Use GitHub Actions to build/test; no release artifacts are published from this feature branch. Validate Core, Web/Tauri config round trips, Android VPN socket protection and Docker/Android end-to-end traffic using an authorized controlled relay before merging.

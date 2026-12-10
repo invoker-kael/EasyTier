@@ -144,23 +144,7 @@ jobs:
           cargo build --release --locked \
             --target x86_64-unknown-linux-musl \
             --package easytier --features jemalloc
-      - name: Checkout upstream EasyTier source
-        uses: actions/checkout@v5
-        with:
-          repository: EasyTier/EasyTier
-          ref: main
-          path: upstream
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Apply self-hosted API host selector
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp easytier-web/frontend/src/components/Login.vue upstream/easytier-web/frontend/src/components/Login.vue
-          cp easytier-web/frontend/src/modules/api-host.ts upstream/easytier-web/frontend/src/modules/api-host.ts
-          cp easytier-web/frontend-lib/src/locales/en.yaml upstream/easytier-web/frontend-lib/src/locales/en.yaml
-          cp easytier-web/frontend-lib/src/locales/cn.yaml upstream/easytier-web/frontend-lib/src/locales/cn.yaml
-      - name: Setup upstream Web Rust target
+      - name: Setup matching Web Rust target
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: 1.95
@@ -170,17 +154,16 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
-      - name: Setup upstream Node.js
+      - name: Setup Web Node.js
         uses: actions/setup-node@v5
         with:
           node-version: 22
-      - name: Setup upstream pnpm
+      - name: Setup Web pnpm
         uses: pnpm/action-setup@v5
         with:
           version: 10
           run_install: false
-      - name: Build upstream Web frontend
-        working-directory: upstream
+      - name: Build matching Web frontend
         shell: bash
         run: |
           set -euo pipefail
@@ -190,8 +173,7 @@ jobs:
             mkdir -p easytier-web/frontend/dist/config-generator
             cp -R easytier-web/config-generator/dist/. easytier-web/frontend/dist/config-generator/
           fi
-      - name: Build original upstream Web Embed
-        working-directory: upstream
+      - name: Build matching Web Embed
         shell: bash
         run: |
           set -euo pipefail
@@ -206,8 +188,8 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets stage-linux docker-context/easytier-linux-x86_64
           cp target/x86_64-unknown-linux-musl/release/easytier-{core,cli} stage-linux/
-          cp upstream/target/x86_64-unknown-linux-musl/release/easytier-web-embed stage-linux/
-          git -C upstream rev-parse HEAD > stage-linux/UPSTREAM_WEB_COMMIT.txt
+          cp target/x86_64-unknown-linux-musl/release/easytier-web-embed stage-linux/
+          git rev-parse HEAD > stage-linux/WEB_SOURCE_COMMIT.txt
           cp stage-linux/easytier-{core,cli,web-embed} docker-context/easytier-linux-x86_64/
           printf '%s\n' "${{ needs.meta.outputs.source_sha }}" > stage-linux/SOURCE_COMMIT.txt
           tar -C stage-linux -czf "release-assets/easytier-linux-x86_64-${{ needs.meta.outputs.version }}.tar.gz" .

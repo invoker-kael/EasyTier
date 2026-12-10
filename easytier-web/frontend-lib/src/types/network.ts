@@ -247,6 +247,7 @@ function peerWithoutHttpProxy(uri: string): string | undefined {
     const url = new URL(uri)
     if (url.protocol !== 'tcp:') return undefined
     url.searchParams.delete('http_proxy')
+    url.searchParams.delete('upstream_proxy')
     return url.toString()
   } catch {
     return undefined
@@ -266,7 +267,7 @@ function peersFromUrls(urls: string[], existingPeers: NetworkPeerConfig[]): Netw
     if (exact) return { ...exact, uri }
     const target = peerWithoutHttpProxy(uri)
     const matches = target === undefined ? [] : existingPeers.filter((peer) =>
-      (peer.uri.includes('http_proxy=') || uri.includes('http_proxy=')) &&
+      (/(?:[?&])(?:http_proxy|upstream_proxy)=/.test(peer.uri) || /(?:[?&])(?:http_proxy|upstream_proxy)=/.test(uri)) &&
       peerWithoutHttpProxy(peer.uri) === target,
     )
     // Fail closed if equivalent destinations have different identity metadata.

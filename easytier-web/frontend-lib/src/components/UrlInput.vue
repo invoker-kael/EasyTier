@@ -9,6 +9,7 @@ const props = defineProps<{
     placeholder?: string
     protos: { [proto: string]: number }
     allowHttpProxy?: boolean
+    proxyNames?: string[]
 }>()
 
 const { t } = useI18n()
@@ -138,11 +139,29 @@ const splitPeerPath = (path: string) => {
     }
 }
 
+const upstreamProxy = computed({
+    get: () => splitPeerPath(internalValue.value.path).params.get('upstream_proxy') || '',
+    set: (value: string) => {
+        const { base, params, fragment } = splitPeerPath(internalValue.value.path)
+        if (value) {
+            params.set('upstream_proxy', value)
+            params.delete('http_proxy')
+        } else {
+            params.delete('upstream_proxy')
+        }
+        const query = params.toString()
+        internalValue.value.path = base + (query ? `?${query}` : '') + fragment
+    },
+})
+
 const httpProxy = computed({
     get: () => splitPeerPath(internalValue.value.path).params.get('http_proxy') || '',
     set: (value: string | undefined) => {
         const { base, params, fragment } = splitPeerPath(internalValue.value.path)
-        if (value?.trim()) params.set('http_proxy', value.trim())
+        if (value?.trim()) {
+            params.set('http_proxy', value.trim())
+            params.delete('upstream_proxy')
+        }
         else params.delete('http_proxy')
         const query = params.toString()
         internalValue.value.path = base + (query ? `?${query}` : '') + fragment
@@ -198,8 +217,9 @@ const onProtoChange = (newProto: string) => {
     if (oldDefault !== undefined && internalValue.value.port === oldDefault && newDefault !== undefined) {
         internalValue.value.port = newDefault
     }
-    if (oldProto === 'tcp' && newProto !== 'tcp' && httpProxy.value) {
+    if (oldProto === 'tcp' && newProto !== 'tcp') {
         httpProxy.value = ''
+        upstreamProxy.value = ''
     }
     internalValue.value.proto = newProto
 }
@@ -227,9 +247,17 @@ const onProtoChange = (newProto: string) => {
             <slot name="actions"></slot>
         </InputGroup>
         <div v-if="supportsHttpProxy" class="http-proxy-full mt-2 gap-1">
-            <label class="text-xs">{{ t('http_connect_proxy') }}</label>
-            <InputText v-model="httpProxy" placeholder="http://proxy.example.com:8080" fluid />
-            <small class="text-surface-500">{{ t('http_connect_proxy_help') }}</small>
+            <label class="text-xs">{{ t('upstream_proxy_profile') }}</label>
+            <select v-model="upstreamProxy" class="border rounded p-2 w-full bg-transparent">
+                <option value="">{{ t('upstream_proxy_none') }}</option>
+                <option v-if="upstreamProxy && !(proxyNames || []).includes(upstreamProxy)" :value="upstreamProxy">{{ upstreamProxy }} ({{ t('upstream_proxy_missing') }})</option>
+                <option v-for="name in proxyNames || []" :key="name" :value="name">{{ name }}</option>
+            </select>
+            <template v-if="!upstreamProxy">
+                <label class="text-xs">{{ t('http_connect_proxy') }}</label>
+                <InputText v-model="httpProxy" placeholder="http://proxy.example.com:8080" fluid />
+                <small class="text-surface-500">{{ t('http_connect_proxy_help') }}</small>
+            </template>
         </div>
 
         <div
@@ -260,9 +288,17 @@ const onProtoChange = (newProto: string) => {
                         :placeholder="String(protos[internalValue.proto] ?? 11010)" />
                 </div>
                 <div v-if="supportsHttpProxy" class="flex flex-col gap-2">
-                    <label>{{ t('http_connect_proxy') }}</label>
-                    <InputText v-model="httpProxy" placeholder="http://proxy.example.com:8080" fluid />
-                    <small>{{ t('http_connect_proxy_help') }}</small>
+                    <label class="text-xs">{{ t('upstream_proxy_profile') }}</label>
+            <select v-model="upstreamProxy" class="border rounded p-2 w-full bg-transparent">
+                <option value="">{{ t('upstream_proxy_none') }}</option>
+                <option v-if="upstreamProxy && !(proxyNames || []).includes(upstreamProxy)" :value="upstreamProxy">{{ upstreamProxy }} ({{ t('upstream_proxy_missing') }})</option>
+                <option v-for="name in proxyNames || []" :key="name" :value="name">{{ name }}</option>
+            </select>
+                    <template v-if="!upstreamProxy">
+                        <label>{{ t('http_connect_proxy') }}</label>
+                        <InputText v-model="httpProxy" placeholder="http://proxy.example.com:8080" fluid />
+                        <small>{{ t('http_connect_proxy_help') }}</small>
+                    </template>
                 </div>
                 <div v-if="supportsPath" class="flex flex-col gap-2">
                     <label>{{ t('path') }}</label>

@@ -17,6 +17,7 @@ import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AclManager from './acl/AclManager.vue'
 import UrlListInput from './UrlListInput.vue'
+import UpstreamProxyEditor from './UpstreamProxyEditor.vue'
 import { createVpnPortalConfig } from '../modules/vpnPortal'
 import type { VpnPortalClientConfig } from '../types/network'
 
@@ -358,9 +359,11 @@ function removeVpnPortalClient(index: number) {
                   </div>
                   <div class="items-center flex flex-col p-fluid gap-y-2">
                     <UrlListInput id="initial_nodes" v-model="curNetwork.peer_urls" :protos="protos" allow-http-proxy
+                      :proxy-names="(curNetwork.upstream_proxy || []).map(profile => profile.name)"
                       defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
                       :placeholder="t('initial_node_placeholder')" />
                   </div>
+                  <UpstreamProxyEditor v-model="curNetwork.upstream_proxy" v-model:peer-urls="curNetwork.peer_urls" />
                 </div>
               </div>
             </div>
