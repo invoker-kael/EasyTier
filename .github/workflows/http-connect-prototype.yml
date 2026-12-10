@@ -69,7 +69,7 @@ jobs:
           path: easytier-http-connect-test-amd64.tar.gz
           if-no-files-found: error
   android-test:
-    name: Android ARM64 debug APK
+    name: Android ARM64 signed release APK
     needs: [core, frontend]
     runs-on: ubuntu-24.04
     steps:
@@ -95,13 +95,38 @@ jobs:
           pnpm-build-filter: ''
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build debug APK
+      - name: Build signed Release APK
         working-directory: easytier-gui
-        run: pnpm tauri android build --debug --apk --target aarch64 --split-per-abi
+        run: pnpm tauri android build --apk --target aarch64 --split-per-abi
+      - name: Verify installable ARM64 release package
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          APK=easytier-gui/src-tauri/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk
+          test -s "$APK"
+          unzip -tq "$APK"
+          "$SDK_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$SDK_TOOLS/zipalign" -c -v 4 "$APK"
+          "$SDK_TOOLS/aapt" dump badging "$APK" > "$RUNNER_TEMP/apk-badging.txt"
+          cat "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "package: name='com.kkrainbow.easytier'" "$RUNNER_TEMP/apk-badging.txt"
+          grep -E "^native-code:.*'arm64-v8a'" "$RUNNER_TEMP/apk-badging.txt"
+          "$SDK_TOOLS/aapt" dump xmltree "$APK" AndroidManifest.xml > "$RUNNER_TEMP/apk-manifest.txt"
+          if grep -E 'android:testOnly.*(0xffffffff|0x1)([^0-9a-fA-F]|$)' "$RUNNER_TEMP/apk-manifest.txt"; then
+            echo "Rejecting testOnly APK; use a normal release package."
+            exit 1
+          fi
+          if grep -E 'android:debuggable.*(0xffffffff|0x1)([^0-9a-fA-F]|$)' "$RUNNER_TEMP/apk-manifest.txt"; then
+            echo "Rejecting debuggable APK."
+            exit 1
+          fi
+          mkdir -p verified-apk
+          cp "$APK" verified-apk/easytier-http-connect-test-arm64-release.apk
       - uses: actions/upload-artifact@v5
         with:
           name: http-connect-android-arm64
-          path: easytier-gui/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: verified-apk/easytier-http-connect-test-arm64-release.apk
           if-no-files-found: error
 
   publish-test:
@@ -135,11 +160,7 @@ jobs:
           test -n "$(find release-assets/android -type f -name '*.apk' -print -quit)"
           mkdir -p publish
           cp release-assets/docker/easytier-http-connect-test-amd64.tar.gz publish/
-          count=0
-          while IFS= read -r -d '' apk; do
-            count=$((count+1))
-            cp "$apk" "publish/easytier-http-connect-test-arm64-${count}.apk"
-          done < <(find release-assets/android -type f -name '*.apk' -print0)
+          cp release-assets/android/easytier-http-connect-test-arm64-release.apk publish/
           printf '%s\n' "$GITHUB_SHA" > publish/SOURCE_COMMIT.txt
           (cd publish && sha256sum *.apk *.tar.gz SOURCE_COMMIT.txt > SHA256SUMS.txt)
       - name: Publish GitHub prerelease (never latest)
@@ -157,7 +178,7 @@ jobs:
             --target "$GITHUB_SHA" \
             --prerelease --latest=false \
             --title "EasyTier HTTP CONNECT test ${GITHUB_SHA:0:8}" \
-            --notes "Experimental build from feature/http-connect-peer. Includes Linux amd64 Docker image archive, Android ARM64 debug APK, optional custom Host and validated headers. TFO is not implemented. Use authorized proxies only. Device testing is still required. Android debug signature may differ from installed production APK. Stable releases and latest image are unchanged. Docker test tag: invokerkael/easytier-custom:$TEST_TAG (published by the next step if credentials and registry are available)."
+            --notes "Experimental build from feature/http-connect-peer. Includes Linux amd64 Docker image archive, Android ARM64 signed release APK, optional custom Host and validated headers. TFO is not implemented. Use authorized proxies only. Device testing is still required. APK signature, ZIP structure, alignment, package ID, ABI and manifest flags were checked in CI. Actual device installation remains unverified. Stable releases and latest image are unchanged. Docker test tag: invokerkael/easytier-custom:$TEST_TAG (published by the next step if credentials and registry are available)."
       - name: Load isolated test image
         shell: bash
         run: |
