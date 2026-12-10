@@ -54,8 +54,33 @@ impl UpstreamProxyConfig {
     }
 }
 
-/// CONNECT uses an authority-form request target. Host is generated from
-/// that authority, not from an unrelated virtual host.
+/// Validate a single Host authority without permitting header injection,
+/// userinfo, paths, whitespace, or an invalid explicit port.
+fn validate_host_header(value: &str) -> anyhow::Result<()> {
+    ensure!(
+        !value.is_empty()
+            && value.len() <= 512
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)),
+        "invalid proxy Host header"
+    );
+    let url = Url::parse(&format!("http://{value}/"))
+        .map_err(|_| anyhow::anyhow!("invalid proxy Host header"))?;
+    ensure!(
+        url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.port_or_known_default().is_some_and(|port| port != 0)
+            && !value.ends_with(':'),
+        "invalid proxy Host header"
+    );
+    Ok(())
+}
+
+/// CONNECT uses the configured peer as the authority-form request target.
+/// An explicit Host header is optional for compatible authorized proxies.
 pub fn validate_headers(headers: &BTreeMap<String, String>) -> anyhow::Result<()> {
     let mut names = BTreeSet::new();
     let mut total = 0usize;
@@ -69,13 +94,16 @@ pub fn validate_headers(headers: &BTreeMap<String, String>) -> anyhow::Result<()
         let lower = name.to_ascii_lowercase();
         ensure!(names.insert(lower.clone()), "duplicate proxy header name");
         ensure!(
-            !matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding" | "trailer" | "upgrade" | "expect" | "connection"),
-            "reserved CONNECT header; Host is derived from the peer address"
+            !matches!(lower.as_str(), "content-length" | "transfer-encoding" | "trailer" | "upgrade" | "expect" | "connection"),
+            "reserved CONNECT framing header"
         );
         ensure!(
             value.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)),
             "invalid proxy header value"
         );
+        if lower == "host" {
+            validate_host_header(value)?;
+        }
         total += name.len() + value.len() + 4;
         ensure!(total <= 8192, "proxy headers exceed size limit");
     }

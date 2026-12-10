@@ -102,8 +102,16 @@ where
 {
     let authority = authority(peer)?;
     validate_headers(headers)?;
-    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    let host = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or(&authority);
+    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {host}\r\n");
     for (name, value) in headers {
+        if name.eq_ignore_ascii_case("host") {
+            continue;
+        }
         request.push_str(name);
         request.push_str(": ");
         request.push_str(value);
@@ -186,7 +194,15 @@ mod tests {
         assert_eq!(resolved.url.as_str(), "http://proxy.example:8080/");
         assert_eq!(resolved.headers.get("X-Test").unwrap(), "example");
         assert!(resolve_proxy(&peer, &[]).is_err());
-        assert!(validate_headers(&BTreeMap::from([("Host".to_owned(), "unrelated.example".to_owned())])).is_err());
+        assert!(validate_headers(&BTreeMap::from([("Host".to_owned(), "proxy.example".to_owned())])).is_ok());
+        for invalid in ["", "host:0", "host:65536", "host:", "user@host", "host/path", "host name", "host\r\nX-Test: yes"] {
+            assert!(validate_headers(&BTreeMap::from([("Host".to_owned(), invalid.to_owned())])).is_err());
+        }
+        assert!(validate_headers(&BTreeMap::from([
+            ("Host".to_owned(), "proxy.example".to_owned()),
+            ("hOsT".to_owned(), "other.example".to_owned()),
+        ])).is_err());
+        assert!(validate_headers(&BTreeMap::from([("Content-Length".to_owned(), "1".to_owned())])).is_err());
         assert!(validate_headers(&BTreeMap::from([("X-Test".to_owned(), "x\r\nInjected: yes".to_owned())])).is_err());
     }
 
@@ -228,6 +244,28 @@ mod tests {
         });
         negotiate(&mut client, &peer, &headers).await.unwrap();
         client.write_all(b"payload").await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_host_is_sent_once_without_changing_connect_target() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let peer = Url::parse("tcp://home.example:11010").unwrap();
+        let headers = BTreeMap::from([
+            ("hOsT".to_owned(), "proxy.example:8080".to_owned()),
+            ("X-Example".to_owned(), "fixture-value".to_owned()),
+        ]);
+        let task = tokio::spawn(async move {
+            let expected = b"CONNECT home.example:11010 HTTP/1.1\r\nHost: proxy.example:8080\r\nX-Example: fixture-value\r\n\r\n";
+            let mut request = vec![0; expected.len()];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request.as_slice(), expected);
+            server.write_all(b"HTTP/1.1 200 OK\r\n\r\npayload").await.unwrap();
+        });
+        negotiate(&mut client, &peer, &headers).await.unwrap();
+        let mut payload = [0; 7];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"payload");
         task.await.unwrap();
     }
 

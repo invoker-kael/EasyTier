@@ -33,7 +33,7 @@ describe('named upstream proxy profiles', () => {
     const uri = direct + '?upstream_proxy=relay-1'
     const config = {
       ...DEFAULT_NETWORK_CONFIG(),
-      upstream_proxy: [{ name: 'relay-1', server: 'proxy.example.com', port: 8080, headers: { 'X-Example': 'example-value' } }],
+      upstream_proxy: [{ name: 'relay-1', server: 'proxy.example.com', port: 8080, headers: { Host: 'proxy.example.com:8080', 'X-Example': 'example-value' } }],
       peer_urls: [uri],
       peers: [{ uri: direct, peer_public_key: 'example-pinned-key' }],
     }

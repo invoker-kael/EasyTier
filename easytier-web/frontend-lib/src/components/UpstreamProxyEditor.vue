@@ -45,7 +45,7 @@ const removeProfile = (index: number) => {
 }
 const validHeader = (name: string) =>
     /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) &&
-    !['host', 'content-length', 'transfer-encoding', 'trailer', 'upgrade', 'expect', 'connection'].includes(name.toLowerCase())
+    !['content-length', 'transfer-encoding', 'trailer', 'upgrade', 'expect', 'connection'].includes(name.toLowerCase())
 const addHeader = (profile: UpstreamProxyConfig) => {
     profile.headers ??= {}
     let n = 1
