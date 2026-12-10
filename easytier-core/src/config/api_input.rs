@@ -754,6 +754,28 @@ uri = "tcp://home.example.com:11010?upstream_proxy=relay-1"
         let restored = api.gen_config().unwrap();
         assert_eq!(config.get_upstream_proxies(), restored.get_upstream_proxies());
         assert_eq!(config.get_peers(), restored.get_peers());
+        // Exercise the actual running-instance management RPC projection,
+        // not just the form/TOML conversion.
+        #[cfg(feature = "web-client")]
+        {
+            let projected = super::super::api::network_config_from_toml(&restored);
+            assert_eq!(projected.upstream_proxy, api.upstream_proxy);
+            assert_eq!(projected.peer_urls, api.peer_urls);
+            assert_eq!(projected.peers, api.peers);
+            let json = serde_json::to_value(&projected).unwrap();
+            let readback: NetworkConfig = serde_json::from_value(json).unwrap();
+            let saved_again = readback.gen_config().unwrap();
+            assert_eq!(saved_again.get_upstream_proxies(), config.get_upstream_proxies());
+            assert_eq!(saved_again.get_peers(), config.get_peers());
+
+            // Deletion must also round-trip, rather than resurrecting old profiles.
+            let mut cleared = readback;
+            cleared.upstream_proxy.clear();
+            cleared.peer_urls.clear();
+            cleared.peers.clear();
+            let cleared = cleared.gen_config().unwrap();
+            assert!(super::super::api::network_config_from_toml(&cleared).upstream_proxy.is_empty());
+        }
         #[cfg(feature = "config-write")]
         {
             assert!(!restored.dump_redacted().contains("fixture-secret"));

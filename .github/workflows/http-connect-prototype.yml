@@ -130,7 +130,7 @@ jobs:
           if-no-files-found: error
 
   publish-test:
-    name: Publish isolated prerelease and test Docker tag
+    name: Publish isolated GitHub prerelease
     if: github.ref == 'refs/heads/feature/http-connect-peer'
     needs: [docker-test, android-test]
     runs-on: ubuntu-24.04
@@ -178,7 +178,24 @@ jobs:
             --target "$GITHUB_SHA" \
             --prerelease --latest=false \
             --title "EasyTier HTTP CONNECT test ${GITHUB_SHA:0:8}" \
-            --notes "Experimental build from feature/http-connect-peer. Includes Linux amd64 Docker image archive, Android ARM64 signed release APK, optional custom Host and validated headers. TFO is not implemented. Use authorized proxies only. Device testing is still required. APK signature, ZIP structure, alignment, package ID, ABI and manifest flags were checked in CI. Actual device installation remains unverified. Stable releases and latest image are unchanged. Docker test tag: invokerkael/easytier-custom:$TEST_TAG (published by the next step if credentials and registry are available)."
+            --notes "Experimental build from feature/http-connect-peer. Includes Linux amd64 Docker image archive, Android ARM64 signed release APK, optional custom Host and validated headers. TFO is not implemented. Use authorized proxies only. Device testing is still required. APK signature, ZIP structure, alignment, package ID, ABI and manifest flags were checked in CI. Actual device installation remains unverified. Stable releases and latest image are unchanged. Docker test tag: invokerkael/easytier-custom:$TEST_TAG (published independently by the Docker test job). Includes running-instance RPC proxy configuration readback fix."
+
+  publish-docker-test:
+    name: Publish Docker test tag independently of Android
+    if: github.ref == 'refs/heads/feature/http-connect-peer'
+    needs: [docker-test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: http-connect-docker-amd64
+          path: publish
+      - name: Set isolated Docker tag
+        shell: bash
+        run: |
+          echo "TEST_TAG=http-connect-test-${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
       - name: Load isolated test image
         shell: bash
         run: |
