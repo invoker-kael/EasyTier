@@ -2,7 +2,10 @@
 //! Reuse the host socket factory so Android VPN socket protection is retained.
 //! Never accept proxy credentials in a peer URI, which is visible in diagnostics.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, ensure};
+use crate::config::upstream_proxy::{UpstreamProxyConfig, valid_profile_name, validate_headers};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use url::Url;
 
@@ -36,6 +39,48 @@ pub(super) fn proxy_for_peer(peer: &Url) -> anyhow::Result<Option<Url>> {
     Ok(proxy)
 }
 
+pub(super) struct ResolvedProxy {
+    pub url: Url,
+    pub headers: BTreeMap<String, String>,
+}
+
+fn profile_name(peer: &Url) -> anyhow::Result<Option<String>> {
+    let mut name = None;
+    for (key, value) in peer.query_pairs() {
+        if key != "upstream_proxy" {
+            continue;
+        }
+        ensure!(name.is_none(), "duplicate upstream proxy reference");
+        ensure!(peer.scheme() == "tcp", "upstream proxy requires a TCP peer");
+        ensure!(valid_profile_name(&value), "invalid upstream proxy profile name");
+        name = Some(value.into_owned());
+    }
+    if name.is_some() {
+        authority(peer)?;
+    }
+    Ok(name)
+}
+
+pub(super) fn has_proxy(peer: &Url) -> anyhow::Result<bool> {
+    let legacy = proxy_for_peer(peer)?;
+    let name = profile_name(peer)?;
+    ensure!(legacy.is_none() || name.is_none(), "multiple proxy settings for peer");
+    Ok(legacy.is_some() || name.is_some())
+}
+
+pub(super) fn resolve_proxy(
+    peer: &Url,
+    profiles: &[UpstreamProxyConfig],
+) -> anyhow::Result<Option<ResolvedProxy>> {
+    has_proxy(peer)?;
+    if let Some(name) = profile_name(peer)? {
+        let profile = profiles.iter().find(|profile| profile.name == name)
+            .context("referenced upstream proxy profile does not exist")?;
+        return Ok(Some(ResolvedProxy { url: profile.url()?, headers: profile.headers.clone() }));
+    }
+    Ok(proxy_for_peer(peer)?.map(|url| ResolvedProxy { url, headers: BTreeMap::new() }))
+}
+
 fn authority(peer: &Url) -> anyhow::Result<String> {
     let host = peer.host_str().context("TCP peer has no host")?;
     let port = peer.port().unwrap_or(11010);
@@ -49,12 +94,22 @@ fn authority(peer: &Url) -> anyhow::Result<String> {
 }
 
 /// Reads exactly the header, never consuming bytes from the EasyTier tunnel.
-pub(super) async fn negotiate<S>(socket: &mut S, peer: &Url) -> anyhow::Result<()>
+pub(super) async fn negotiate<S>(
+    socket: &mut S, peer: &Url, headers: &BTreeMap<String, String>,
+) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let authority = authority(peer)?;
-    let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    validate_headers(headers)?;
+    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    for (name, value) in headers {
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
     socket.write_all(request.as_bytes()).await?;
     socket.flush().await?;
     let mut response = Vec::new();
@@ -118,6 +173,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn named_profile_validates_and_rejects_ambiguous_headers() {
+        let peer = Url::parse("tcp://home.example:11010?upstream_proxy=test").unwrap();
+        let profile = UpstreamProxyConfig {
+            name: "test".to_owned(),
+            server: "proxy.example".to_owned(),
+            port: 8080,
+            headers: BTreeMap::from([("X-Test".to_owned(), "example".to_owned())]),
+        };
+        let resolved = resolve_proxy(&peer, &[profile]).unwrap().unwrap();
+        assert_eq!(resolved.url.as_str(), "http://proxy.example:8080/");
+        assert_eq!(resolved.headers.get("X-Test").unwrap(), "example");
+        assert!(resolve_proxy(&peer, &[]).is_err());
+        assert!(validate_headers(&BTreeMap::from([("Host".to_owned(), "unrelated.example".to_owned())])).is_err());
+        assert!(validate_headers(&BTreeMap::from([("X-Test".to_owned(), "x\r\nInjected: yes".to_owned())])).is_err());
+    }
+
     #[tokio::test]
     async fn preserves_tunnel_payload_after_connect() {
         let (mut client, mut server) = tokio::io::duplex(1024);
@@ -132,7 +204,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        negotiate(&mut client, &peer).await.unwrap();
+        negotiate(&mut client, &peer, &BTreeMap::new()).await.unwrap();
         let mut payload = [0; 7];
         client.read_exact(&mut payload).await.unwrap();
         assert_eq!(&payload, b"payload");
@@ -148,7 +220,7 @@ mod tests {
             let (mut client, mut server) = tokio::io::duplex(MAX_RESPONSE_HEADER + 1024);
             server.write_all(&response).await.unwrap();
             let peer = Url::parse("tcp://home.example:11010").unwrap();
-            assert!(negotiate(&mut client, &peer).await.is_err());
+            assert!(negotiate(&mut client, &peer, &BTreeMap::new()).await.is_err());
         }
     }
 }

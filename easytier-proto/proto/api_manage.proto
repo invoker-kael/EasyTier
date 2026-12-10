@@ -116,6 +116,7 @@ message NetworkConfig {
   optional bool enable_udp_fec = 78;
   optional bool enable_udp_fec_kcp = 79;
   optional bool enable_udp_fec_quic = 80;
+  repeated UpstreamProxyConfig upstream_proxy = 81;
 }
 
 message ManagedCredentialConfig {
@@ -144,6 +145,13 @@ message VpnPortalConfig {
   repeated VpnPortalClientConfig clients = 3;
   // Omitted in existing configurations, where the portal is enabled.
   optional bool enabled = 4;
+}
+
+message UpstreamProxyConfig {
+  string name = 1;
+  string server = 2;
+  uint32 port = 3;
+  map<string, string> headers = 4;
 }
 
 message NetworkPeerConfig {

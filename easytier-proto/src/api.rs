@@ -353,6 +353,18 @@ pub mod manage {
     #[cfg(feature = "json-rpc")]
     include!(concat!(env!("OUT_DIR"), "/api.manage.serde.rs"));
 
+    impl std::fmt::Debug for UpstreamProxyConfig {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("UpstreamProxyConfig")
+                .field("name", &self.name)
+                .field("server", &self.server)
+                .field("port", &self.port)
+                .field("headers", &"<redacted>")
+                .finish()
+        }
+    }
+
     impl std::fmt::Debug for ManagedCredentialConfig {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter

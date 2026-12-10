@@ -52,12 +52,19 @@ fn is_manual_endpoint_scheme(scheme: &str) -> bool {
 
 /// Checks supported connector and discovery schemes without resolving the URL.
 pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
-    http_proxy::proxy_for_peer(url)?;
+    http_proxy::has_proxy(url)?;
     if ManualTransport::from_url(url).is_ok() || is_manual_endpoint_scheme(url.scheme()) {
         Ok(())
     } else {
         anyhow::bail!("unsupported core manual connector URL: {url}")
     }
+}
+
+pub(crate) fn validate_peer_proxy(
+    url: &Url,
+    profiles: &[crate::config::upstream_proxy::UpstreamProxyConfig],
+) -> anyhow::Result<()> {
+    http_proxy::resolve_proxy(url, profiles).map(|_| ())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +209,7 @@ where
             ));
         }
 
-        let proxy = http_proxy::proxy_for_peer(&endpoint.url)?;
+        let proxy = http_proxy::resolve_proxy(&endpoint.url, &self.options.upstream_proxies)?;
         if proxy.is_some() && requested_url.scheme() != "tcp" {
             anyhow::bail!("HTTP proxy must be explicitly configured on a TCP peer");
         }
@@ -223,7 +230,7 @@ where
             );
         }
 
-        let dial_url = proxy.as_ref().unwrap_or(&endpoint.url);
+        let dial_url = proxy.as_ref().map(|proxy| &proxy.url).unwrap_or(&endpoint.url);
         let transport = ManualTransport::from_url(&endpoint.url)?;
         let mut connected = if transport == ManualTransport::ByteStream {
             ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
@@ -249,7 +256,7 @@ where
             .await?
         };
 
-        if proxy.is_some() {
+        if let Some(proxy) = &proxy {
             let ConnectedTransport::Tcp(socket) = &mut connected else {
                 anyhow::bail!("HTTP proxy requires a TCP transport");
             };
@@ -257,7 +264,7 @@ where
                 "HTTP CONNECT",
                 Instant::now(),
                 self.options.endpoint_discovery_timeout,
-                http_proxy::negotiate(socket, &endpoint.url),
+                http_proxy::negotiate(socket, &endpoint.url, &proxy.headers),
             )
             .await?;
             endpoint.tunnel_prefixes.push("http-connect".to_owned());
@@ -315,6 +322,8 @@ pub struct ManualConnectorOptions {
     pub endpoint_discovery_timeout: Duration,
     pub bind_device: bool,
     pub allow_interface_bind: bool,
+    #[serde(default)]
+    pub upstream_proxies: Vec<crate::config::upstream_proxy::UpstreamProxyConfig>,
     pub tcp_bind: TcpBindOptions,
     pub udp_bind: UdpBindOptions,
 }
@@ -327,6 +336,7 @@ impl Default for ManualConnectorOptions {
             endpoint_discovery_timeout: Duration::from_secs(20),
             bind_device: false,
             allow_interface_bind: true,
+            upstream_proxies: Vec::new(),
             tcp_bind: TcpBindOptions::default(),
             udp_bind: UdpBindOptions::direct_connect(),
         }
@@ -340,7 +350,7 @@ impl ManualConnectorOptions {
         protocol: &dyn ClientProtocolUpgrader<TcpSocket>,
     ) -> Duration {
         if is_manual_endpoint_scheme(url.scheme())
-            || http_proxy::proxy_for_peer(url).is_ok_and(|proxy| proxy.is_some())
+            || http_proxy::has_proxy(url).unwrap_or(false)
         {
             self.endpoint_discovery_timeout
         } else {
@@ -524,6 +534,7 @@ where
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
         validate_manual_url(&url)?;
+        validate_peer_proxy(&url, &self.data.options.upstream_proxies)?;
         let _state_guard = self.data.state.state_lock.lock().unwrap();
         self.data.state.removed.remove(&url);
         if !self.data.state.reconnecting.contains(&url) {
@@ -750,7 +761,7 @@ async fn resolve_reconnect_ip_versions(
     context: SocketContext,
     dns: &dyn DnsResolver,
 ) -> anyhow::Result<Vec<IpVersion>> {
-    if http_proxy::proxy_for_peer(url)?.is_some() {
+    if http_proxy::has_proxy(url)? {
         // Resolve the proxy, not the destination, during the actual dial.
         return Ok(vec![IpVersion::Both]);
     }
@@ -865,11 +876,11 @@ where
         ),
     )
     .await?;
-    let proxy = http_proxy::proxy_for_peer(&endpoint.url)?;
+    let proxy = http_proxy::resolve_proxy(&endpoint.url, &data.options.upstream_proxies)?;
     if proxy.is_some() && requested_url.scheme() != "tcp" {
         anyhow::bail!("HTTP proxy must be explicitly configured on a TCP peer");
     }
-    let dial_url = proxy.as_ref().unwrap_or(&endpoint.url);
+    let dial_url = proxy.as_ref().map(|proxy| &proxy.url).unwrap_or(&endpoint.url);
     let uses_external_tunnel =
         proxy.is_none() && data.host.supports_external_tunnel(endpoint.url.scheme());
     if endpoint.url.scheme() != "ring"
@@ -957,11 +968,11 @@ where
                 ConnectedTransport::ByteStream(data.host.connect_byte_stream(&endpoint.url).await?)
             }
         };
-        if proxy.is_some() {
+        if let Some(proxy) = &proxy {
             let ConnectedTransport::Tcp(socket) = &mut connected else {
                 anyhow::bail!("HTTP proxy requires a TCP transport");
             };
-            http_proxy::negotiate(socket, &endpoint.url).await?;
+            http_proxy::negotiate(socket, &endpoint.url, &proxy.headers).await?;
             endpoint.tunnel_prefixes.push("http-connect".to_owned());
         }
         data.protocol.upgrade_client(connected, endpoint.url).await

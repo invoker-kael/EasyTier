@@ -135,6 +135,7 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "mapped_listeners",
     "exit_nodes",
     "peer",
+    "upstream_proxy",
     "proxy_network",
     "vpn_portal_config",
     "routes",
@@ -255,6 +256,14 @@ impl NetworkConfigExt for NetworkConfig {
         }
         let cfg = TomlConfigLoader::default();
         cfg.set_dns(self.dns.clone());
+        let profiles = self.upstream_proxy.iter().map(|profile| super::upstream_proxy::UpstreamProxyConfig {
+            name: profile.name.clone(),
+            server: profile.server.clone(),
+            port: profile.port,
+            headers: profile.headers.clone(),
+        }).collect::<Vec<_>>();
+        super::upstream_proxy::validate_profiles(&profiles)?;
+        cfg.set_upstream_proxies(profiles);
         cfg.set_id(
             self.instance_id
                 .clone()
@@ -608,6 +617,12 @@ impl NetworkConfigExt for NetworkConfig {
             .get_ipv6_public_addr_prefix()
             .map(|prefix| prefix.to_string());
 
+        result.upstream_proxy = config.get_upstream_proxies().into_iter().map(|profile| manage::UpstreamProxyConfig {
+            name: profile.name,
+            server: profile.server,
+            port: profile.port,
+            headers: profile.headers,
+        }).collect();
         let peers = config.get_peers();
         result.networking_method = Some(NetworkingMethod::Manual as i32);
         if !peers.is_empty() {
