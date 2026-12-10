@@ -802,6 +802,54 @@ uri = "tcp://home.example.com:11010?upstream_proxy=relay-1"
         assert!(TomlConfigLoader::new_from_str("[[peer]]\nuri='tcp://home.example:11010?upstream_proxy=missing'").is_err());
     }
 
+    #[cfg(feature = "endpoint-discovery")]
+    #[test]
+    fn upstream_proxy_protocol_fields_round_trip() {
+        let input = r#"
+[[upstream_proxy]]
+name = "tls"
+type = "https"
+server = "proxy.example"
+port = 443
+tls_server_name = "proxy.example"
+allow_insecure = true
+
+[[upstream_proxy]]
+name = "socks"
+type = "socks5"
+server = "proxy.example"
+port = 1080
+username = "fixture-user"
+password = "fixture-password"
+
+[[upstream_proxy]]
+name = "socks4a"
+type = "socks4a"
+server = "proxy.example"
+port = 1080
+user_id = "fixture-id"
+
+[[peer]]
+uri = "tcp://home.example:11010?upstream_proxy=tls"
+"#;
+        let original = TomlConfigLoader::new_from_str(input).unwrap();
+        let api = NetworkConfig::new_from_config(&original).unwrap();
+        let restored = api.gen_config().unwrap();
+        assert_eq!(restored.get_upstream_proxies(), original.get_upstream_proxies());
+        #[cfg(feature = "web-client")]
+        {
+            let projected = super::super::api::network_config_from_toml(&restored);
+            let json = serde_json::to_value(&projected).unwrap();
+            let readback: NetworkConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(readback.gen_config().unwrap().get_upstream_proxies(), original.get_upstream_proxies());
+        }
+        #[cfg(feature = "config-write")]
+        {
+            assert!(!restored.dump_redacted().contains("fixture-password"));
+            assert!(!restored.dump_redacted().contains("fixture-id"));
+        }
+    }
+
     #[test]
     fn dns_records_survive_toml_and_form_edits() {
         for dns in [

@@ -372,6 +372,72 @@ mod tls_proxy {
         let stream = TlsConnector::from(Arc::new(config)).connect(name, socket).await.context("HTTPS proxy TLS handshake failed")?;
         Ok(TlsSocket(stream))
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        // Public, disposable P-256 test certificate/key; never used for real connections.
+        const CERT: &str = "MIIBnjCCAUWgAwIBAgIUBqT0azbYRDGpl7GEeqZwb5WOyREwCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwNcHJveHkuZXhhbXBsZTAeFw0yNjEyMTAxMzQ4MjdaFw0zNjEyMDcxMzQ4MjdaMBgxFjAUBgNVBAMMDXByb3h5LmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQ/pz61X3CFvo3wv50WJ1KjhuZ4vB2BpVqrZ30Ge5ZxAEvt7GA4UG5j7tAdogr6PgFD5+MwFgcFA5lOY6y+y9aRo20wazAdBgNVHQ4EFgQUXa8TZXoAa7KE1JgcCl7RU2Mi2XkwHwYDVR0jBBgwFoAUXa8TZXoAa7KE1JgcCl7RU2Mi2XkwDwYDVR0TAQH/BAUwAwEB/zAYBgNVHREEETAPgg1wcm94eS5leGFtcGxlMAoGCCqGSM49BAMCA0cAMEQCIA8plb3ZJHKk1dCm59lOTHdi2kXO0Lsj0OTnjNJV5nBKAiAEpqTYhsAghNnFFdt3eLuYK3HXZiF+lZWpccDm1b2qbQ==";
+        const KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgv1xT+zxybJEgaANfjiGj+81W1+y2jk95fZ/LBSwb39uhRANCAAQ/pz61X3CFvo3wv50WJ1KjhuZ4vB2BpVqrZ30Ge5ZxAEvt7GA4UG5j7tAdogr6PgFD5+MwFgcFA5lOY6y+y9aR";
+
+        struct TestSocket(DuplexStream);
+        impl AsyncRead for TestSocket {
+            fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for TestSocket {
+            fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut self.0).poll_write(cx, buf) }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.0).poll_flush(cx) }
+            fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.0).poll_shutdown(cx) }
+        }
+        impl VirtualTcpSocket for TestSocket {
+            fn local_addr(&self) -> io::Result<SocketAddr> { Ok("127.0.0.1:12345".parse().unwrap()) }
+            fn peer_addr(&self) -> io::Result<SocketAddr> { Ok("127.0.0.1:443".parse().unwrap()) }
+        }
+
+        #[tokio::test]
+        async fn self_signed_tls_is_rejected_by_default_and_allowed_only_by_opt_in() {
+            let cert = CertificateDer::from(base64::engine::general_purpose::STANDARD.decode(CERT).unwrap());
+            let key = PrivatePkcs8KeyDer::from(base64::engine::general_purpose::STANDARD.decode(KEY).unwrap());
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions().unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key.into()).unwrap();
+            for allow in [false, true] {
+                let (client, server) = tokio::io::duplex(8192);
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config.clone()));
+                let task = tokio::spawn(async move {
+                    let stream = acceptor.accept(server).await;
+                    if !allow { return; }
+                    let mut stream = stream.unwrap();
+                    let expected = b"CONNECT home.example:11010 HTTP/1.1\r\nHost: home.example:11010\r\n\r\n";
+                    let mut request = vec![0; expected.len()];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request, expected);
+                    stream.write_all(b"HTTP/1.1 200 OK\r\n\r\npayload").await.unwrap();
+                    stream.flush().await.unwrap();
+                });
+                let profile = UpstreamProxyConfig { name: "test".into(), server: "proxy.example".into(), port: 443,
+                    r#type: Some("https".into()), allow_insecure: allow.then_some(true), ..Default::default() };
+                let result = connect(TestSocket(client), &profile.url().unwrap(), &profile).await;
+                if allow {
+                    let mut stream = result.unwrap();
+                    super::super::negotiate(&mut stream, &"tcp://home.example:11010".parse().unwrap(), &Default::default()).await.unwrap();
+                    let mut data = [0; 7];
+                    stream.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"payload");
+                } else {
+                    assert!(result.is_err());
+                }
+                task.await.unwrap();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -491,6 +557,109 @@ mod tests {
         client.read_exact(&mut payload).await.unwrap();
         assert_eq!(&payload, b"payload");
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_remote_dns_auth_and_payload() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            let mut method = [0; 3];
+            server.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 1, 2]);
+            server.write_all(&[5, 2]).await.unwrap();
+            let mut auth = [0; 9];
+            server.read_exact(&mut auth).await.unwrap();
+            assert_eq!(&auth, b"\x01\x03usr\x03pwd");
+            server.write_all(&[1, 0]).await.unwrap();
+            let expected = b"\x05\x01\x00\x03\x0chome.example\x2b\x02";
+            let mut req = vec![0; expected.len()];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, expected);
+            server.write_all(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00payload").await.unwrap();
+        });
+        socks5(&mut client, &"tcp://home.example:11010".parse().unwrap(), Some(("usr", "pwd"))).await.unwrap();
+        let mut payload = [0; 7];
+        client.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"payload");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_refuses_auth_downgrade_and_rejected_connect() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        server.write_all(&[5, 0]).await.unwrap();
+        assert!(socks5(&mut client, &"tcp://home.example:11010".parse().unwrap(), Some(("usr", "pwd"))).await.is_err());
+
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        server.write_all(&[5, 0, 5, 5, 0, 1]).await.unwrap();
+        assert!(socks5(&mut client, &"tcp://192.0.2.1:11010".parse().unwrap(), None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn socks5_ipv6_target_and_ipv6_bound_address() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            let mut method = [0; 3];
+            server.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 1, 0]);
+            server.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0; 22];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[..4], &[5, 1, 0, 4]);
+            assert_eq!(&req[4..20], &"2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+            assert_eq!(&req[20..], &11010u16.to_be_bytes());
+            let mut response = vec![5, 0, 0, 4];
+            response.extend_from_slice(&[0; 18]);
+            response.push(42);
+            server.write_all(&response).await.unwrap();
+        });
+        socks5(&mut client, &"tcp://[2001:db8::1]:11010".parse().unwrap(), None).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 42);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks4_and_socks4a_preserve_payload() {
+        for remote_dns in [false, true] {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            let ip = if remote_dns { std::net::Ipv4Addr::new(0,0,0,1) } else { std::net::Ipv4Addr::new(192,0,2,1) };
+            let domain = remote_dns.then_some("home.example");
+            let task = tokio::spawn(async move {
+                let mut expected = vec![4, 1, 0x2b, 0x02];
+                expected.extend_from_slice(&ip.octets());
+                expected.extend_from_slice(b"fixture\0");
+                if remote_dns { expected.extend_from_slice(b"home.example\0"); }
+                let mut request = vec![0; expected.len()];
+                server.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, expected);
+                server.write_all(b"\x00\x5a\x00\x00\x00\x00\x00\x00payload").await.unwrap();
+            });
+            socks4(&mut client, 11010, ip, domain, "fixture").await.unwrap();
+            let mut payload = [0; 7];
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"payload");
+            task.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn proxy_config_is_fail_closed_and_legacy_http_is_default() {
+        let mut profile = UpstreamProxyConfig { name: "test".into(), server: "proxy.example".into(), port: 1080, ..Default::default() };
+        assert_eq!(profile.kind(), "http");
+        assert!(profile.url().is_ok());
+        profile.r#type = Some("socks5".into());
+        profile.username = Some("fixture".into());
+        assert!(profile.url().is_err());
+        profile.password = Some("fixture-password".into());
+        assert!(profile.url().is_ok());
+        assert!(!format!("{profile:?}").contains("fixture-password"));
+        profile.headers.insert("Host".into(), "proxy.example".into());
+        assert!(profile.url().is_err());
+        profile.headers.clear();
+        profile.allow_insecure = Some(true);
+        assert!(profile.url().is_err());
+        profile.r#type = Some("unsupported".into());
+        assert!(profile.url().is_err());
     }
 
     #[tokio::test]
