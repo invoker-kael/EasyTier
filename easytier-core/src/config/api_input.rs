@@ -261,6 +261,12 @@ impl NetworkConfigExt for NetworkConfig {
             server: profile.server.clone(),
             port: profile.port,
             headers: profile.headers.clone(),
+            r#type: profile.r#type.clone(),
+            username: profile.username.clone(),
+            password: profile.password.clone(),
+            user_id: profile.user_id.clone(),
+            tls_server_name: profile.tls_server_name.clone(),
+            allow_insecure: profile.allow_insecure.clone(),
         }).collect::<Vec<_>>();
         super::upstream_proxy::validate_profiles(&profiles)?;
         cfg.set_upstream_proxies(profiles);
@@ -625,6 +631,12 @@ impl NetworkConfigExt for NetworkConfig {
             server: profile.server,
             port: profile.port,
             headers: profile.headers,
+            r#type: profile.r#type,
+            username: profile.username,
+            password: profile.password,
+            user_id: profile.user_id,
+            tls_server_name: profile.tls_server_name,
+            allow_insecure: profile.allow_insecure,
         }).collect();
         let peers = config.get_peers();
         result.networking_method = Some(NetworkingMethod::Manual as i32);
@@ -739,6 +751,9 @@ mod tests {
 name = "relay-1"
 server = "proxy.example.com"
 port = 8080
+type = "http"
+username = "fixture-user"
+password = "fixture-password"
 
 [upstream_proxy.headers]
 X-Example = "fixture-secret"
@@ -751,6 +766,8 @@ uri = "tcp://home.example.com:11010?upstream_proxy=relay-1"
         assert_eq!(api.upstream_proxy.len(), 1);
         assert_eq!(api.upstream_proxy[0].headers["X-Example"], "fixture-secret");
         assert!(!format!("{api:?}").contains("fixture-secret"));
+        assert!(!format!("{api:?}").contains("fixture-password"));
+        assert_eq!(api.upstream_proxy[0].password.as_deref(), Some("fixture-password"));
         let restored = api.gen_config().unwrap();
         assert_eq!(config.get_upstream_proxies(), restored.get_upstream_proxies());
         assert_eq!(config.get_peers(), restored.get_peers());
@@ -779,6 +796,7 @@ uri = "tcp://home.example.com:11010?upstream_proxy=relay-1"
         #[cfg(feature = "config-write")]
         {
             assert!(!restored.dump_redacted().contains("fixture-secret"));
+            assert!(!restored.dump_redacted().contains("fixture-password"));
             assert!(restored.dump().contains("fixture-secret"));
         }
         assert!(TomlConfigLoader::new_from_str("[[peer]]\nuri='tcp://home.example:11010?upstream_proxy=missing'").is_err());

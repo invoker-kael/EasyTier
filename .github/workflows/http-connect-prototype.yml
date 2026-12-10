@@ -1,7 +1,7 @@
 name: HTTP CONNECT prototype checks
 on:
   push:
-    branches: [feature/http-connect-peer]
+    branches: [feature/http-connect-peer, feature/upstream-proxy-protocols]
   workflow_dispatch:
 permissions:
   contents: read
@@ -132,7 +132,7 @@ jobs:
 
   publish-test:
     name: Publish isolated GitHub prerelease
-    if: github.ref == 'refs/heads/feature/http-connect-peer'
+    if: github.ref == 'refs/heads/feature/http-connect-peer' || github.ref == 'refs/heads/feature/upstream-proxy-protocols'
     needs: [docker-test, android-test]
     runs-on: ubuntu-24.04
     permissions:
@@ -151,8 +151,10 @@ jobs:
         run: |
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA:0:8}"
-          echo "TEST_TAG=http-connect-test-${SHORT_SHA}" >> "$GITHUB_ENV"
-          echo "RELEASE_TAG=v2.7.1-http-connect-test.${SHORT_SHA}" >> "$GITHUB_ENV"
+          PREFIX=http-connect-test
+          if [[ "$GITHUB_REF_NAME" == "feature/upstream-proxy-protocols" ]]; then PREFIX=upstream-proxy-test; fi
+          echo "TEST_TAG=${PREFIX}-${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=v2.7.1-${PREFIX}.${SHORT_SHA}" >> "$GITHUB_ENV"
       - name: Validate test artifacts
         shell: bash
         run: |
@@ -179,11 +181,11 @@ jobs:
             --target "$GITHUB_SHA" \
             --prerelease --latest=false \
             --title "EasyTier HTTP CONNECT test ${GITHUB_SHA:0:8}" \
-            --notes "Experimental build from feature/http-connect-peer. Includes Linux amd64 Docker image archive, Android ARM64 signed release APK, optional custom Host and validated headers. TFO is not implemented. Use authorized proxies only. Device testing is still required. APK signature, ZIP structure, alignment, package ID, ABI and manifest flags were checked in CI. Actual device installation remains unverified. Stable releases and latest image are unchanged. Docker test tag: invokerkael/easytier-custom:$TEST_TAG (published independently by the Docker test job). Includes running-instance RPC proxy configuration readback fix."
+            --notes "Experimental build from $GITHUB_REF_NAME. Includes Linux amd64 Docker image archive, Android ARM64 signed release APK, optional custom Host and validated headers. TFO is not implemented. Use authorized proxies only. Device testing is still required. APK signature, ZIP structure, alignment, package ID, ABI and manifest flags were checked in CI. Actual device installation remains unverified. Stable releases and latest image are unchanged. Docker test tag: invokerkael/easytier-custom:$TEST_TAG (published independently by the Docker test job). Includes running-instance RPC proxy configuration readback fix."
 
   publish-docker-test:
     name: Publish Docker test tag independently of Android
-    if: github.ref == 'refs/heads/feature/http-connect-peer'
+    if: github.ref == 'refs/heads/feature/http-connect-peer' || github.ref == 'refs/heads/feature/upstream-proxy-protocols'
     needs: [docker-test]
     runs-on: ubuntu-24.04
     permissions:
@@ -196,7 +198,9 @@ jobs:
       - name: Set isolated Docker tag
         shell: bash
         run: |
-          echo "TEST_TAG=http-connect-test-${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
+          PREFIX=http-connect-test
+          if [[ "$GITHUB_REF_NAME" == "feature/upstream-proxy-protocols" ]]; then PREFIX=upstream-proxy-test; fi
+          echo "TEST_TAG=${PREFIX}-${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
       - name: Load isolated test image
         shell: bash
         run: |

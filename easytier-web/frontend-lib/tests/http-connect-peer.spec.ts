@@ -47,3 +47,19 @@ describe('named upstream proxy profiles', () => {
     expect(toBackendNetworkConfig(restored).peers?.[0]).toMatchObject({ uri: direct, peer_public_key: 'example-pinned-key' })
   })
 })
+
+describe('multi-protocol upstream proxies', () => {
+  it('round trips protocol, credentials and explicit insecure TLS opt-in', () => {
+    const config = {
+      ...DEFAULT_NETWORK_CONFIG(),
+      upstream_proxy: [
+        { name: 'tls', type: 'https', server: 'proxy.example.com', port: 443, headers: { Host: 'proxy.example.com' }, tls_server_name: 'proxy.example.com', allow_insecure: true },
+        { name: 'socks', type: 'socks5', server: 'proxy.example.com', port: 1080, headers: {}, username: 'fixture', password: 'fixture-password' },
+        { name: 'socks4', type: 'socks4', server: 'proxy.example.com', port: 1080, headers: {}, user_id: 'fixture' },
+        { name: 'socks4a', type: 'socks4a', server: 'proxy.example.com', port: 1080, headers: {} },
+      ],
+      peer_urls: [direct + '?upstream_proxy=tls'],
+    }
+    expect(normalizeNetworkConfig(toBackendNetworkConfig(config)).upstream_proxy).toEqual(config.upstream_proxy)
+  })
+})

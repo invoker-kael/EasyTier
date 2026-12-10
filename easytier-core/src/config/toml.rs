@@ -535,6 +535,11 @@ impl TomlConfig {
     fn redact_secrets(config: &mut Config) {
         const REDACTED: &str = "<redacted>";
         for profile in &mut config.upstream_proxy {
+            for secret in [&mut profile.username, &mut profile.password, &mut profile.user_id] {
+                if secret.is_some() {
+                    *secret = Some(REDACTED.to_owned());
+                }
+            }
             for value in profile.headers.values_mut() {
                 *value = REDACTED.to_owned();
             }

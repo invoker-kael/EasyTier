@@ -232,7 +232,7 @@ where
 
         let dial_url = proxy.as_ref().map(|proxy| &proxy.url).unwrap_or(&endpoint.url);
         let transport = ManualTransport::from_url(&endpoint.url)?;
-        let mut connected = if proxy.is_some() {
+        let connected = if proxy.is_some() {
             // Standalone connectors also need a deterministic address fallback.
             let started_at = Instant::now();
             let timeout = self.options.endpoint_discovery_timeout;
@@ -302,23 +302,22 @@ where
             .await?
         };
 
-        if let Some(proxy) = &proxy {
-            let ConnectedTransport::Tcp(socket) = &mut connected else {
-                anyhow::bail!("HTTP proxy requires a TCP transport");
+        let tunnel = if let Some(proxy) = &proxy {
+            let ConnectedTransport::Tcp(socket) = connected else {
+                anyhow::bail!("upstream proxy requires a TCP transport");
             };
-            with_timeout_budget(
-                "HTTP CONNECT",
+            let tunnel = with_timeout_budget(
+                "upstream proxy handshake",
                 Instant::now(),
                 self.options.endpoint_discovery_timeout,
-                http_proxy::negotiate(socket, &endpoint.url, &proxy.headers),
-            )
-            .await?;
-            endpoint.tunnel_prefixes.push("http-connect".to_owned());
-        }
-        let tunnel = self
-            .protocol
-            .upgrade_client(connected, endpoint.url)
-            .await?;
+                http_proxy::upgrade_proxy(socket, endpoint.url, proxy, self.dns.as_ref(),
+                    self.options.socket_context(transport, ip_version), self.protocol.as_ref()),
+            ).await?;
+            endpoint.tunnel_prefixes.push(proxy.prefix().to_owned());
+            tunnel
+        } else {
+            self.protocol.upgrade_client(connected, endpoint.url).await?
+        };
         Ok(apply_resolved_endpoint_info(
             tunnel,
             requested_url,
@@ -1015,7 +1014,7 @@ where
                 });
         }
         let transport = transport.expect("non-Ring endpoint should have a transport");
-        let mut connected = match resolved {
+        let connected = match resolved {
             Some(candidates) => {
                 let mut last_error = anyhow::anyhow!("no usable remote address");
                 let mut connection = None;
@@ -1056,14 +1055,18 @@ where
             }
         };
         if let Some(proxy) = &proxy {
-            let ConnectedTransport::Tcp(socket) = &mut connected else {
-                anyhow::bail!("HTTP proxy requires a TCP transport");
+            let ConnectedTransport::Tcp(socket) = connected else {
+                anyhow::bail!("upstream proxy requires a TCP transport");
             };
-            http_proxy::negotiate(socket, &endpoint.url, &proxy.headers).await?;
-            tracing::info!(target = %endpoint.url, "HTTP CONNECT tunnel established");
-            endpoint.tunnel_prefixes.push("http-connect".to_owned());
+            let tunnel = http_proxy::upgrade_proxy(socket, endpoint.url.clone(), proxy,
+                data.dns.as_ref(), data.options.socket_context(transport, ip_version),
+                data.protocol.as_ref()).await?;
+            tracing::info!(target = %endpoint.url, protocol = proxy.kind(), "upstream proxy tunnel established");
+            endpoint.tunnel_prefixes.push(proxy.prefix().to_owned());
+            Ok(tunnel)
+        } else {
+            data.protocol.upgrade_client(connected, endpoint.url).await
         }
-        data.protocol.upgrade_client(connected, endpoint.url).await
     })
     .await
     .map_err(|error| {

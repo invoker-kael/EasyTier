@@ -42,6 +42,21 @@ pub(super) fn proxy_for_peer(peer: &Url) -> anyhow::Result<Option<Url>> {
 pub(super) struct ResolvedProxy {
     pub url: Url,
     pub headers: BTreeMap<String, String>,
+    pub profile: Option<UpstreamProxyConfig>,
+}
+impl ResolvedProxy {
+    pub(super) fn kind(&self) -> &str {
+        self.profile.as_ref().map(UpstreamProxyConfig::kind).unwrap_or("http")
+    }
+    pub(super) fn prefix(&self) -> &'static str {
+        match self.kind() {
+            "https" => "https-connect",
+            "socks5" => "socks5",
+            "socks4" => "socks4",
+            "socks4a" => "socks4a",
+            _ => "http-connect",
+        }
+    }
 }
 
 fn profile_name(peer: &Url) -> anyhow::Result<Option<String>> {
@@ -76,9 +91,9 @@ pub(super) fn resolve_proxy(
     if let Some(name) = profile_name(peer)? {
         let profile = profiles.iter().find(|profile| profile.name == name)
             .context("referenced upstream proxy profile does not exist")?;
-        return Ok(Some(ResolvedProxy { url: profile.url()?, headers: profile.headers.clone() }));
+        return Ok(Some(ResolvedProxy { url: profile.url()?, headers: profile.headers.clone(), profile: Some(profile.clone()) }));
     }
-    Ok(proxy_for_peer(peer)?.map(|url| ResolvedProxy { url, headers: BTreeMap::new() }))
+    Ok(proxy_for_peer(peer)?.map(|url| ResolvedProxy { url, headers: BTreeMap::new(), profile: None }))
 }
 
 fn authority(peer: &Url) -> anyhow::Result<String> {
@@ -151,6 +166,214 @@ where
     anyhow::bail!("HTTP proxy response header exceeds limit")
 }
 
+// SOCKS negotiation reads only its own response; the subsequent stream is the EasyTier tunnel.
+async fn socks5<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut S, peer: &Url, user: Option<(&str, &str)>,
+) -> anyhow::Result<()> {
+    let method = if user.is_some() { 2 } else { 0 };
+    socket.write_all(&[5, 1, method]).await?;
+    socket.flush().await?;
+    let mut reply = [0; 2];
+    socket.read_exact(&mut reply).await?;
+    ensure!(reply == [5, method], "SOCKS5 authentication method rejected");
+    if let Some((username, password)) = user {
+        let mut auth = vec![1, username.len() as u8];
+        auth.extend_from_slice(username.as_bytes());
+        auth.push(password.len() as u8);
+        auth.extend_from_slice(password.as_bytes());
+        socket.write_all(&auth).await?;
+        socket.flush().await?;
+        socket.read_exact(&mut reply).await?;
+        ensure!(reply == [1, 0], "SOCKS5 authentication failed");
+    }
+    let host = peer.host_str().context("missing SOCKS5 target")?.trim_matches(['[', ']']);
+    let mut request = vec![5, 1, 0];
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            request.push(1);
+            request.extend_from_slice(&ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            request.push(4);
+            request.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            ensure!(!host.is_empty() && host.len() <= 255, "invalid SOCKS5 target domain");
+            request.extend_from_slice(&[3, host.len() as u8]);
+            request.extend_from_slice(host.as_bytes());
+        }
+    }
+    request.extend_from_slice(&peer.port().unwrap_or(11010).to_be_bytes());
+    socket.write_all(&request).await?;
+    socket.flush().await?;
+    let mut result = [0; 4];
+    socket.read_exact(&mut result).await?;
+    ensure!(result[0] == 5 && result[2] == 0, "invalid SOCKS5 response");
+    ensure!(result[1] == 0, "SOCKS5 CONNECT rejected with status {}", result[1]);
+    let len = match result[3] {
+        1 => 4,
+        4 => 16,
+        3 => socket.read_u8().await? as usize,
+        _ => anyhow::bail!("invalid SOCKS5 response address type"),
+    };
+    let mut bound = vec![0; len + 2];
+    socket.read_exact(&mut bound).await?;
+    Ok(())
+}
+
+async fn socks4<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut S, port: u16, ip: std::net::Ipv4Addr, domain: Option<&str>, user_id: &str,
+) -> anyhow::Result<()> {
+    let mut request = vec![4, 1];
+    request.extend_from_slice(&port.to_be_bytes());
+    request.extend_from_slice(&ip.octets());
+    request.extend_from_slice(user_id.as_bytes());
+    request.push(0);
+    if let Some(domain) = domain {
+        ensure!(!domain.is_empty() && domain.len() <= 253 && !domain.as_bytes().contains(&0), "invalid SOCKS4a domain");
+        request.extend_from_slice(domain.as_bytes());
+        request.push(0);
+    }
+    socket.write_all(&request).await?;
+    socket.flush().await?;
+    let mut reply = [0; 8];
+    socket.read_exact(&mut reply).await?;
+    ensure!(reply[0] == 0 && reply[1] == 90, "SOCKS4 CONNECT rejected with status {}", reply[1]);
+    Ok(())
+}
+
+pub(super) async fn upgrade_proxy<S: crate::socket::tcp::VirtualTcpSocket>(
+    mut socket: S,
+    peer: Url,
+    proxy: &ResolvedProxy,
+    dns: &dyn crate::host::dns::DnsResolver,
+    context: crate::socket::SocketContext,
+    protocol: &dyn crate::connectivity::protocol::ClientProtocolUpgrader<S>,
+) -> anyhow::Result<Box<dyn crate::tunnel::Tunnel>> {
+    use base64::Engine as _;
+    use crate::connectivity::transport::ConnectedTransport;
+    let user = proxy.profile.as_ref().and_then(|p| p.username.as_deref().zip(p.password.as_deref()));
+    match proxy.kind() {
+        "http" | "https" => {
+            let mut headers = proxy.headers.clone();
+            if let Some((username, password)) = user {
+                let basic = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+                headers.insert("Proxy-Authorization".to_owned(), format!("Basic {basic}"));
+            }
+            if proxy.kind() == "https" {
+                #[cfg(feature = "endpoint-discovery")]
+                {
+                    let profile = proxy.profile.as_ref().context("missing HTTPS profile")?;
+                    let mut tls = tls_proxy::connect(socket, &proxy.url, profile).await?;
+                    negotiate(&mut tls, &peer, &headers).await?;
+                    return Ok(crate::connectivity::protocol::raw::upgrade_connected_tcp(tls, peer)?);
+                }
+                #[cfg(not(feature = "endpoint-discovery"))]
+                anyhow::bail!("HTTPS proxy support is disabled in this build");
+            }
+            negotiate(&mut socket, &peer, &headers).await?;
+        }
+        "socks5" => socks5(&mut socket, &peer, user).await?,
+        "socks4" | "socks4a" => {
+            let host = peer.host_str().context("missing SOCKS4 target")?.trim_matches(['[', ']']);
+            let target = host.parse::<std::net::IpAddr>();
+            let (ip, domain) = match target {
+                Ok(std::net::IpAddr::V4(ip)) => (ip, None),
+                Ok(std::net::IpAddr::V6(_)) => anyhow::bail!("SOCKS4 does not support IPv6 targets"),
+                Err(_) if proxy.kind() == "socks4a" => (std::net::Ipv4Addr::new(0, 0, 0, 1), Some(host)),
+                Err(_) => {
+                    let addresses = super::resolve_url_addrs(&peer, 11010, context.with_ip_version(crate::socket::IpVersion::V4), dns).await?;
+                    let ip = addresses.into_iter().find_map(|addr| match addr {
+                        std::net::SocketAddr::V4(addr) => Some(*addr.ip()),
+                        _ => None,
+                    }).context("SOCKS4 target has no IPv4 address")?;
+                    (ip, None)
+                }
+            };
+            let user_id = proxy.profile.as_ref().and_then(|p| p.user_id.as_deref()).unwrap_or("");
+            socks4(&mut socket, peer.port().unwrap_or(11010), ip, domain, user_id).await?;
+        }
+        _ => anyhow::bail!("unsupported upstream proxy protocol"),
+    }
+    protocol.upgrade_client(ConnectedTransport::Tcp(socket), peer).await
+}
+
+#[cfg(feature = "endpoint-discovery")]
+mod tls_proxy {
+    use std::{io, net::SocketAddr, pin::Pin, sync::Arc, task::{Context, Poll}};
+    use anyhow::Context as _;
+    use rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
+        client::danger::{ServerCertVerified, ServerCertVerifier, HandshakeSignatureValid},
+        pki_types::{CertificateDer, ServerName, UnixTime}};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio_rustls::{TlsConnector, client::TlsStream};
+    use crate::{config::upstream_proxy::UpstreamProxyConfig, socket::tcp::VirtualTcpSocket};
+
+    // Explicit opt-in bypasses chain and hostname checks, but still validates
+    // the handshake signature and retains encryption. Never used by default.
+    #[derive(Debug)]
+    struct InsecureVerifier(Arc<rustls::crypto::CryptoProvider>);
+    impl ServerCertVerifier for InsecureVerifier {
+        fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+        fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    pub(super) struct TlsSocket<S>(TlsStream<S>);
+    impl<S: VirtualTcpSocket> AsyncRead for TlsSocket<S> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl<S: VirtualTcpSocket> AsyncWrite for TlsSocket<S> {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+    impl<S: VirtualTcpSocket> VirtualTcpSocket for TlsSocket<S> {
+        fn local_addr(&self) -> io::Result<SocketAddr> { self.0.get_ref().0.local_addr() }
+        fn peer_addr(&self) -> io::Result<SocketAddr> { self.0.get_ref().0.peer_addr() }
+    }
+    pub(super) async fn connect<S: VirtualTcpSocket>(socket: S, url: &url::Url, profile: &UpstreamProxyConfig) -> anyhow::Result<TlsSocket<S>> {
+        let host = profile.tls_server_name.as_deref()
+            .or_else(|| url.host_str()).context("missing HTTPS proxy server name")?
+            .trim_matches(['[', ']']);
+        let name = ServerName::try_from(host.to_owned()).map_err(|_| anyhow::anyhow!("invalid HTTPS proxy server name"))?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
+        let config = if profile.allow_insecure.unwrap_or(false) {
+            tracing::warn!(proxy = %profile.name, "HTTPS proxy certificate verification explicitly disabled");
+            builder.dangerous().with_custom_certificate_verifier(Arc::new(InsecureVerifier(provider))).with_no_client_auth()
+        } else {
+            #[cfg(feature = "system-certificates")]
+            let builder = {
+                use rustls_platform_verifier::BuilderVerifierExt as _;
+                builder.with_platform_verifier().context("loading platform TLS verifier failed")?
+            };
+            #[cfg(not(feature = "system-certificates"))]
+            let builder = builder.with_root_certificates(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() });
+            builder.with_no_client_auth()
+        };
+        let stream = TlsConnector::from(Arc::new(config)).connect(name, socket).await.context("HTTPS proxy TLS handshake failed")?;
+        Ok(TlsSocket(stream))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +412,7 @@ mod tests {
             server: "proxy.example".to_owned(),
             port: 8080,
             headers: BTreeMap::from([("X-Test".to_owned(), "example".to_owned())]),
+            ..Default::default()
         };
         let resolved = resolve_proxy(&peer, &[profile]).unwrap().unwrap();
         assert_eq!(resolved.url.as_str(), "http://proxy.example:8080/");

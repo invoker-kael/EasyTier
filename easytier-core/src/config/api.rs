@@ -59,6 +59,12 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
             server: profile.server,
             port: profile.port,
             headers: profile.headers,
+            r#type: profile.r#type,
+            username: profile.username,
+            password: profile.password,
+            user_id: profile.user_id,
+            tls_server_name: profile.tls_server_name,
+            allow_insecure: profile.allow_insecure,
         })
         .collect();
 

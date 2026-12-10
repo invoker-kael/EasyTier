@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Button, InputNumber, InputText, Password } from 'primevue'
+import { Button, Checkbox, InputNumber, InputText, Password, Select } from 'primevue'
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { UpstreamProxyConfig } from '../generated/proto/api_manage'
@@ -22,8 +22,46 @@ const headerValuePlaceholder = (name: string) => {
         case 'authorization': return 'Bearer <token>'
         case 'proxy-connection': return 'Keep-Alive'
         case 'user-agent': return 'MyClient/1.0'
+        case 'x-t5-auth': return 'Your authorized token'
         default: return 'Header value / token'
     }
+}
+const protocols = [
+    { label: 'HTTP CONNECT', value: 'http' },
+    { label: 'HTTPS CONNECT', value: 'https' },
+    { label: 'SOCKS5', value: 'socks5' },
+    { label: 'SOCKS4', value: 'socks4' },
+    { label: 'SOCKS4a', value: 'socks4a' },
+]
+const kind = (profile: UpstreamProxyConfig) => profile.type || 'http'
+const isHttp = (profile: UpstreamProxyConfig) => ['http', 'https'].includes(kind(profile))
+const isSocks4 = (profile: UpstreamProxyConfig) => ['socks4', 'socks4a'].includes(kind(profile))
+const authEnabled = (profile: UpstreamProxyConfig) => profile.username !== undefined || profile.password !== undefined
+const setAuth = (profile: UpstreamProxyConfig, enabled: boolean) => {
+    profile.username = enabled ? (profile.username ?? '') : undefined
+    profile.password = enabled ? (profile.password ?? '') : undefined
+}
+const suggestedPort = (protocol: string) => protocol === 'http' ? 8080 : protocol === 'https' ? 443 : 1080
+const setProtocol = (profile: UpstreamProxyConfig, next: string) => {
+    const previous = kind(profile)
+    if (previous === next) return
+    const clearHeaders = !['http', 'https'].includes(next) && Object.keys(profile.headers || {}).length > 0
+    const clearAuth = ['socks4', 'socks4a'].includes(next) && authEnabled(profile)
+    const clearUserId = !['socks4', 'socks4a'].includes(next) && !!profile.user_id
+    const clearTls = next !== 'https' && (!!profile.tls_server_name || !!profile.allow_insecure)
+    if ((clearHeaders || clearAuth || clearUserId || clearTls) && !window.confirm(t('upstream_proxy_switch_confirm'))) return
+    if (!['http', 'https'].includes(next)) {
+        profile.headers = {}
+        drafts.value = drafts.value.filter(d => d.profile !== profile)
+    }
+    if (['socks4', 'socks4a'].includes(next)) setAuth(profile, false)
+    else profile.user_id = undefined
+    if (next !== 'https') {
+        profile.tls_server_name = undefined
+        profile.allow_insecure = undefined
+    }
+    if (profile.port === suggestedPort(previous)) profile.port = suggestedPort(next)
+    profile.type = next
 }
 const addProfile = () => {
     let n = 1
@@ -69,6 +107,7 @@ const addHeader = (profile: UpstreamProxyConfig) => {
 }
 const commitDraft = (draft: HeaderDraft, explicit = false) => {
     const name = draft.name.trim()
+    if (!drafts.value.some(d => d.id === draft.id)) return
     if (!explicit && (!name || !draft.value)) return
     draft.profile.headers ??= {}
     if (!validHeader(name) || Object.keys(draft.profile.headers).some(k => k.toLowerCase() === name.toLowerCase())) {
@@ -111,6 +150,11 @@ const headerEntries = (profile: UpstreamProxyConfig) => Object.keys(profile.head
                 </div>
                 <Button icon="pi pi-trash" severity="danger" text :aria-label="t('upstream_proxy_remove')" @click="removeProfile(index)" />
             </div>
+            <div class="flex flex-col gap-1">
+                <label>{{ t('upstream_proxy_protocol') }}</label>
+                <Select :model-value="kind(profile)" :options="protocols" option-label="label" option-value="value"
+                    fluid @update:model-value="setProtocol(profile, $event)" />
+            </div>
             <div class="flex gap-2 flex-wrap">
                 <div class="flex flex-col grow min-w-0 gap-1">
                     <label>{{ t('upstream_proxy_server') }}</label>
@@ -121,6 +165,36 @@ const headerEntries = (profile: UpstreamProxyConfig) => Object.keys(profile.head
                     <InputNumber :model-value="profile.port" :min="1" :max="65535" :format="false" fluid @update:model-value="profile.port = $event ?? 0" />
                 </div>
             </div>
+            <template v-if="!isSocks4(profile)">
+                <label class="flex items-center gap-2">
+                    <Checkbox :model-value="authEnabled(profile)" binary @update:model-value="setAuth(profile, $event === true)" />
+                    {{ t('upstream_proxy_auth') }}
+                </label>
+                <div v-if="authEnabled(profile)" class="flex flex-col gap-2">
+                    <label>{{ t('upstream_proxy_username') }}</label>
+                    <InputText v-model="profile.username" placeholder="Username" fluid />
+                    <label>{{ t('upstream_proxy_password') }}</label>
+                    <Password v-model="profile.password" placeholder="Password" :feedback="false" toggleMask fluid />
+                </div>
+            </template>
+            <template v-else>
+                <label>{{ t('upstream_proxy_user_id') }}</label>
+                <InputText :model-value="profile.user_id" placeholder="Optional user ID" fluid
+                    @update:model-value="profile.user_id = $event || undefined" />
+                <small>{{ t(kind(profile) === 'socks4' ? 'upstream_proxy_socks4_dns' : 'upstream_proxy_socks4a_dns') }}</small>
+            </template>
+            <template v-if="kind(profile) === 'https'">
+                <label>{{ t('upstream_proxy_tls_server_name') }}</label>
+                <InputText :model-value="profile.tls_server_name" :placeholder="profile.server || 'proxy.example.com'" fluid
+                    @update:model-value="profile.tls_server_name = $event || undefined" />
+                <label class="flex items-center gap-2">
+                    <Checkbox :model-value="profile.allow_insecure === true" binary
+                        @update:model-value="profile.allow_insecure = $event === true ? true : undefined" />
+                    {{ t('upstream_proxy_allow_insecure') }}
+                </label>
+                <small v-if="profile.allow_insecure" class="text-orange-500">{{ t('upstream_proxy_insecure_warning') }}</small>
+            </template>
+            <template v-if="isHttp(profile)">
             <div class="flex justify-between items-center gap-2">
                 <label>{{ t('upstream_proxy_headers') }}</label>
                 <Button :label="t('upstream_proxy_add_header')" icon="pi pi-plus" size="small" text @click="addHeader(profile)" />
@@ -139,6 +213,7 @@ const headerEntries = (profile: UpstreamProxyConfig) => Object.keys(profile.head
                 <Button icon="pi pi-check" text :aria-label="t('web.common.confirm')" @click="commitDraft(draft, true)" />
                 <Button icon="pi pi-trash" severity="danger" text :aria-label="t('upstream_proxy_remove')" @click="removeDraft(draft.id)" />
             </div>
+            </template>
         </div>
     </div>
 </template>

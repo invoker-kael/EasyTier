@@ -152,6 +152,12 @@ message UpstreamProxyConfig {
   string server = 2;
   uint32 port = 3;
   map<string, string> headers = 4;
+  optional string type = 5;
+  optional string username = 6;
+  optional string password = 7;
+  optional string user_id = 8;
+  optional string tls_server_name = 9;
+  optional bool allow_insecure = 10;
 }
 
 message NetworkPeerConfig {
