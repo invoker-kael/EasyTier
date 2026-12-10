@@ -610,6 +610,9 @@ impl TomlConfig {
 
     fn new_from_config(mut config: Config) -> Result<Self, anyhow::Error> {
         super::upstream_proxy::validate_profiles(&config.upstream_proxy)?;
+        for peer in config.peer.iter().flatten() {
+            crate::connectivity::manual::validate_peer_proxy(&peer.uri, &config.upstream_proxy)?;
+        }
         if let Some(dns) = &config.dns {
             super::dns::compile_dns(dns)?;
         }

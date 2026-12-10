@@ -19,6 +19,7 @@ jobs:
           pnpm: false
           token: ${{ secrets.GITHUB_TOKEN }}
       - run: cargo test -p easytier-core --locked --lib connectivity::manual::http_proxy::tests
+      - run: cargo test -p easytier-core --locked --lib upstream_proxy_profiles_round_trip_and_redact
   frontend:
     runs-on: ubuntu-latest
     steps:
@@ -28,3 +29,77 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           build-filter: easytier-frontend-lib
       - run: pnpm --filter easytier-frontend-lib test:config-ui
+
+  docker-test:
+    name: Docker amd64 test image (no push)
+    needs: [core, frontend]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/prepare-build
+        with:
+          target: x86_64-unknown-linux-musl
+          gui: false
+          pnpm: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build matching Core and Web
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p easytier --features jemalloc
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p easytier-web --features embed
+          mkdir -p docker-context/easytier-linux-x86_64
+          cp target/x86_64-unknown-linux-musl/release/easytier-{core,cli} docker-context/easytier-linux-x86_64/
+          cp target/x86_64-unknown-linux-musl/release/easytier-web docker-context/easytier-linux-x86_64/easytier-web-embed
+          cp .github/workflows/Dockerfile docker-context/Dockerfile
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: docker-context
+          platforms: linux/amd64
+          tags: easytier-http-connect-test:local
+          load: true
+          push: false
+      - name: Check and export image
+        run: |
+          docker run --rm easytier-http-connect-test:local --version
+          docker save easytier-http-connect-test:local | gzip > easytier-http-connect-test-amd64.tar.gz
+      - uses: actions/upload-artifact@v5
+        with:
+          name: http-connect-docker-amd64
+          path: easytier-http-connect-test-amd64.tar.gz
+          if-no-files-found: error
+  android-test:
+    name: Android ARM64 debug APK
+    needs: [core, frontend]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: oracle
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 12.0
+          packages: 'build-tools;34.0.0 ndk;26.0.10792818 platform-tools platforms;android-34'
+      - name: Setup Android environment
+        run: |
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/ndk/26.0.10792818/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/26.0.10792818/" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/prepare-build
+        with:
+          target: aarch64-linux-android
+          gui: false
+          pnpm: true
+          pnpm-build-filter: ''
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build debug APK
+        working-directory: easytier-gui
+        run: pnpm tauri android build --debug --apk --target aarch64 --split-per-abi
+      - uses: actions/upload-artifact@v5
+        with:
+          name: http-connect-android-arm64
+          path: easytier-gui/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error

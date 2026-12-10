@@ -353,6 +353,9 @@ impl NetworkConfigExt for NetworkConfig {
             NetworkingMethod::Standalone => {}
         }
 
+        for peer in cfg.get_peers() {
+            crate::connectivity::manual::validate_peer_proxy(&peer.uri, &cfg.get_upstream_proxies())?;
+        }
         let mut listener_urls = vec![];
         for listener_url in self.listener_urls.iter() {
             if listener_url.is_empty() {
@@ -728,6 +731,36 @@ mod tests {
 
     use super::*;
     use easytier_proto::common::Flags;
+
+    #[test]
+    fn upstream_proxy_profiles_round_trip_and_redact() {
+        let input = r#"
+[[upstream_proxy]]
+name = "relay-1"
+server = "proxy.example.com"
+port = 8080
+
+[upstream_proxy.headers]
+X-Example = "fixture-secret"
+
+[[peer]]
+uri = "tcp://home.example.com:11010?upstream_proxy=relay-1"
+"#;
+        let config = TomlConfigLoader::new_from_str(input).unwrap();
+        let api = NetworkConfig::new_from_config(&config).unwrap();
+        assert_eq!(api.upstream_proxy.len(), 1);
+        assert_eq!(api.upstream_proxy[0].headers["X-Example"], "fixture-secret");
+        assert!(!format!("{api:?}").contains("fixture-secret"));
+        let restored = api.gen_config().unwrap();
+        assert_eq!(config.get_upstream_proxies(), restored.get_upstream_proxies());
+        assert_eq!(config.get_peers(), restored.get_peers());
+        #[cfg(feature = "config-write")]
+        {
+            assert!(!restored.dump_redacted().contains("fixture-secret"));
+            assert!(restored.dump().contains("fixture-secret"));
+        }
+        assert!(TomlConfigLoader::new_from_str("[[peer]]\nuri='tcp://home.example:11010?upstream_proxy=missing'").is_err());
+    }
 
     #[test]
     fn dns_records_survive_toml_and_form_edits() {

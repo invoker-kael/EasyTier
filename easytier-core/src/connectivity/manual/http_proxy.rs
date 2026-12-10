@@ -212,6 +212,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_proxy_headers_are_sent_only_during_connect() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let peer = Url::parse("tcp://home.example:11010").unwrap();
+        let headers = BTreeMap::from([("X-Example".to_owned(), "fixture-value".to_owned())]);
+        let task = tokio::spawn(async move {
+            let expected = b"CONNECT home.example:11010 HTTP/1.1\r\nHost: home.example:11010\r\nX-Example: fixture-value\r\n\r\n";
+            let mut request = vec![0; expected.len()];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request.as_slice(), expected);
+            server.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let mut payload = [0; 7];
+            server.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"payload");
+        });
+        negotiate(&mut client, &peer, &headers).await.unwrap();
+        client.write_all(b"payload").await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn rejects_non_success_and_oversized_response() {
         for response in [
             b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n".to_vec(),
