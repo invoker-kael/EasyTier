@@ -241,6 +241,18 @@ function cleanNetworkPeers(peers: NetworkPeerConfig[] | undefined): NetworkPeerC
     .filter((peer) => peer.uri.length > 0)
 }
 
+// Changing a dialer must not remove a key pinned to the same destination.
+function peerWithoutHttpProxy(uri: string): string | undefined {
+  try {
+    const url = new URL(uri)
+    if (url.protocol !== 'tcp:') return undefined
+    url.searchParams.delete('http_proxy')
+    return url.toString()
+  } catch {
+    return undefined
+  }
+}
+
 function peersFromUrls(urls: string[], existingPeers: NetworkPeerConfig[]): NetworkPeerConfig[] {
   const peersByUri = new Map<string, NetworkPeerConfig>()
   for (const peer of existingPeers) {
@@ -249,10 +261,21 @@ function peersFromUrls(urls: string[], existingPeers: NetworkPeerConfig[]): Netw
     }
   }
 
-  return urls.map((uri) => ({
-    ...(peersByUri.get(uri) ?? {}),
-    uri,
-  }))
+  return urls.map((uri) => {
+    const exact = peersByUri.get(uri)
+    if (exact) return { ...exact, uri }
+    const target = peerWithoutHttpProxy(uri)
+    const matches = target === undefined ? [] : existingPeers.filter((peer) =>
+      (peer.uri.includes('http_proxy=') || uri.includes('http_proxy=')) &&
+      peerWithoutHttpProxy(peer.uri) === target,
+    )
+    // Fail closed if equivalent destinations have different identity metadata.
+    if (matches.length > 1) {
+      const identities = new Set(matches.map((peer) => JSON.stringify({ ...peer, uri: '' })))
+      if (identities.size !== 1) throw new Error('Conflicting identity settings for TCP peer')
+    }
+    return { ...(matches[0] ?? {}), uri }
+  })
 }
 
 export function ensureAclRuleLists(rule: AclRule): AclRule {

@@ -30,6 +30,9 @@ pub(super) fn proxy_for_peer(peer: &Url) -> anyhow::Result<Option<Url>> {
         );
         proxy = Some(parsed);
     }
+    if proxy.is_some() {
+        authority(peer)?;
+    }
     Ok(proxy)
 }
 

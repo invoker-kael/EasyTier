@@ -202,7 +202,13 @@ where
             ));
         }
 
-        if let Some(tunnel) = self.host.connect_external_tunnel(&endpoint.url).await? {
+        let proxy = http_proxy::proxy_for_peer(&endpoint.url)?;
+        if proxy.is_some() && requested_url.scheme() != "tcp" {
+            anyhow::bail!("HTTP proxy must be explicitly configured on a TCP peer");
+        }
+        if proxy.is_none()
+            && let Some(tunnel) = self.host.connect_external_tunnel(&endpoint.url).await?
+        {
             return Ok(apply_resolved_endpoint_info(
                 tunnel,
                 requested_url,
@@ -217,10 +223,6 @@ where
             );
         }
 
-        let proxy = http_proxy::proxy_for_peer(&endpoint.url)?;
-        if proxy.is_some() && requested_url.scheme() != "tcp" {
-            anyhow::bail!("HTTP proxy must be explicitly configured on a TCP peer");
-        }
         let dial_url = proxy.as_ref().unwrap_or(&endpoint.url);
         let transport = ManualTransport::from_url(&endpoint.url)?;
         let mut connected = if transport == ManualTransport::ByteStream {
@@ -868,7 +870,8 @@ where
         anyhow::bail!("HTTP proxy must be explicitly configured on a TCP peer");
     }
     let dial_url = proxy.as_ref().unwrap_or(&endpoint.url);
-    let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme());
+    let uses_external_tunnel =
+        proxy.is_none() && data.host.supports_external_tunnel(endpoint.url.scheme());
     if endpoint.url.scheme() != "ring"
         && !uses_external_tunnel
         && !data.protocol.supports_scheme(endpoint.url.scheme())
