@@ -8,6 +8,23 @@ const { t } = useI18n()
 const profiles = defineModel<UpstreamProxyConfig[]>({ required: true })
 const peers = defineModel<string[]>('peerUrls', { required: true })
 const error = ref('')
+type HeaderDraft = { id: number; profile: UpstreamProxyConfig; name: string; value: string }
+const drafts = ref<HeaderDraft[]>([])
+let nextDraftId = 0
+const headerDrafts = (profile: UpstreamProxyConfig) => drafts.value.filter(d => d.profile === profile)
+const removeDraft = (id: number) => {
+    drafts.value = drafts.value.filter(d => d.id !== id)
+}
+const headerValuePlaceholder = (name: string) => {
+    switch (name.trim().toLowerCase()) {
+        case 'host': return 'proxy.example.com'
+        case 'proxy-authorization': return 'Basic <base64-credentials>'
+        case 'authorization': return 'Bearer <token>'
+        case 'proxy-connection': return 'Keep-Alive'
+        case 'user-agent': return 'MyClient/1.0'
+        default: return 'Header value / token'
+    }
+}
 const addProfile = () => {
     let n = 1
     while (profiles.value.some(p => p.name === `proxy-${n}`)) n++
@@ -40,6 +57,7 @@ const removeProfile = (index: number) => {
         error.value = t('upstream_proxy_in_use')
         return
     }
+    drafts.value = drafts.value.filter(d => d.profile !== profile)
     profiles.value.splice(index, 1)
     error.value = ''
 }
@@ -47,10 +65,19 @@ const validHeader = (name: string) =>
     /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) &&
     !['content-length', 'transfer-encoding', 'trailer', 'upgrade', 'expect', 'connection'].includes(name.toLowerCase())
 const addHeader = (profile: UpstreamProxyConfig) => {
-    profile.headers ??= {}
-    let n = 1
-    while (Object.keys(profile.headers).some(k => k.toLowerCase() === `x-header-${n}`)) n++
-    profile.headers[`X-Header-${n}`] = ''
+    drafts.value.push({ id: nextDraftId++, profile, name: '', value: '' })
+}
+const commitDraft = (draft: HeaderDraft, explicit = false) => {
+    const name = draft.name.trim()
+    if (!explicit && (!name || !draft.value)) return
+    draft.profile.headers ??= {}
+    if (!validHeader(name) || Object.keys(draft.profile.headers).some(k => k.toLowerCase() === name.toLowerCase())) {
+        error.value = t('upstream_proxy_invalid_header')
+        return
+    }
+    draft.profile.headers[name] = draft.value
+    removeDraft(draft.id)
+    error.value = ''
 }
 const renameHeader = (profile: UpstreamProxyConfig, old: string, raw: string) => {
     const name = raw.trim()
@@ -100,9 +127,17 @@ const headerEntries = (profile: UpstreamProxyConfig) => Object.keys(profile.head
             </div>
             <small>{{ t('upstream_proxy_headers_help') }}</small>
             <div v-for="(header, headerIndex) in headerEntries(profile)" :key="headerIndex" class="flex gap-2 items-center flex-wrap">
-                <InputText :model-value="header" class="grow min-w-0" :aria-label="t('upstream_proxy_header_name')" @blur="renameHeader(profile, header, ($event.target as HTMLInputElement).value)" />
-                <Password v-model="profile.headers[header]" :feedback="false" toggleMask :aria-label="t('upstream_proxy_header_value')" class="grow min-w-0" fluid />
+                <InputText :model-value="header" placeholder="Host / X-Custom-Header" class="grow min-w-0" :aria-label="t('upstream_proxy_header_name')" @blur="renameHeader(profile, header, ($event.target as HTMLInputElement).value)" />
+                <Password v-model="profile.headers[header]" :placeholder="headerValuePlaceholder(header)" :feedback="false" toggleMask :aria-label="t('upstream_proxy_header_value')" class="grow min-w-0" fluid />
                 <Button icon="pi pi-trash" severity="danger" text :aria-label="t('upstream_proxy_remove')" @click="delete profile.headers[header]" />
+            </div>
+            <div v-for="draft in headerDrafts(profile)" :key="'draft-' + draft.id" class="flex gap-2 items-center flex-wrap">
+                <InputText v-model="draft.name" placeholder="Host / X-Custom-Header" class="grow min-w-0"
+                    :aria-label="t('upstream_proxy_header_name')" @blur="commitDraft(draft)" @keyup.enter="commitDraft(draft, true)" />
+                <Password v-model="draft.value" :placeholder="headerValuePlaceholder(draft.name)" :feedback="false" toggleMask
+                    :aria-label="t('upstream_proxy_header_value')" class="grow min-w-0" fluid @blur="commitDraft(draft)" @keyup.enter="commitDraft(draft, true)" />
+                <Button icon="pi pi-check" text :aria-label="t('web.common.confirm')" @click="commitDraft(draft, true)" />
+                <Button icon="pi pi-trash" severity="danger" text :aria-label="t('upstream_proxy_remove')" @click="removeDraft(draft.id)" />
             </div>
         </div>
     </div>
