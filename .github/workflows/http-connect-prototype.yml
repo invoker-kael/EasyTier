@@ -20,6 +20,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
       - run: cargo test -p easytier-core --locked --lib connectivity::manual::http_proxy::tests
       - run: cargo test -p easytier-core --locked --lib upstream_proxy_profiles_round_trip_and_redact
+      - run: cargo test -p easytier-core --locked --lib http_proxy_uses_separate_address_families_without_resolving_peer
   frontend:
     runs-on: ubuntu-latest
     steps:
