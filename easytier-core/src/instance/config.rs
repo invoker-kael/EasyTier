@@ -217,6 +217,11 @@ impl CoreInstanceConfig {
             .into_iter()
             .filter(|peer| host.accepts_runtime_url(&peer.uri))
             .collect::<Vec<_>>();
+        let upstream_proxies = config.get_upstream_proxies();
+        crate::config::upstream_proxy::validate_profiles(&upstream_proxies)?;
+        for peer in &peers {
+            crate::connectivity::manual::validate_peer_proxy(&peer.uri, &upstream_proxies)?;
+        }
         let proxy_networks = if host.ignore_unsupported_config && !host.proxy_enabled {
             Vec::new()
         } else {
@@ -416,6 +421,7 @@ impl CoreInstanceConfig {
                     ..Default::default()
                 },
                 manual: ManualConnectorOptions {
+                    upstream_proxies,
                     bind_device: flags.bind_device,
                     allow_interface_bind: host.allow_interface_bind,
                     tcp_bind: tcp_bind.clone(),

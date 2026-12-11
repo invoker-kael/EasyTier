@@ -49,6 +49,25 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
         .get_ipv6_public_addr_prefix()
         .map(|prefix| prefix.to_string());
 
+    // The running-instance RPC must return the same dialer profiles as the
+    // editable configuration; otherwise reopening the form loses the profiles.
+    result.upstream_proxy = config
+        .get_upstream_proxies()
+        .into_iter()
+        .map(|profile| manage::UpstreamProxyConfig {
+            name: profile.name,
+            server: profile.server,
+            port: profile.port,
+            headers: profile.headers,
+            r#type: profile.r#type,
+            username: profile.username,
+            password: profile.password,
+            user_id: profile.user_id,
+            tls_server_name: profile.tls_server_name,
+            allow_insecure: profile.allow_insecure,
+        })
+        .collect();
+
     let peers = config.get_peers();
     result.networking_method = Some(NetworkingMethod::Manual as i32);
     if !peers.is_empty() {

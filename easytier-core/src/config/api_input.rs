@@ -135,6 +135,7 @@ const FORM_MANAGED_TOML_FIELDS: &[&str] = &[
     "mapped_listeners",
     "exit_nodes",
     "peer",
+    "upstream_proxy",
     "proxy_network",
     "vpn_portal_config",
     "routes",
@@ -255,6 +256,20 @@ impl NetworkConfigExt for NetworkConfig {
         }
         let cfg = TomlConfigLoader::default();
         cfg.set_dns(self.dns.clone());
+        let profiles = self.upstream_proxy.iter().map(|profile| super::upstream_proxy::UpstreamProxyConfig {
+            name: profile.name.clone(),
+            server: profile.server.clone(),
+            port: profile.port,
+            headers: profile.headers.clone(),
+            r#type: profile.r#type.clone(),
+            username: profile.username.clone(),
+            password: profile.password.clone(),
+            user_id: profile.user_id.clone(),
+            tls_server_name: profile.tls_server_name.clone(),
+            allow_insecure: profile.allow_insecure.clone(),
+        }).collect::<Vec<_>>();
+        super::upstream_proxy::validate_profiles(&profiles)?;
+        cfg.set_upstream_proxies(profiles);
         cfg.set_id(
             self.instance_id
                 .clone()
@@ -344,6 +359,9 @@ impl NetworkConfigExt for NetworkConfig {
             NetworkingMethod::Standalone => {}
         }
 
+        for peer in cfg.get_peers() {
+            crate::connectivity::manual::validate_peer_proxy(&peer.uri, &cfg.get_upstream_proxies())?;
+        }
         let mut listener_urls = vec![];
         for listener_url in self.listener_urls.iter() {
             if listener_url.is_empty() {
@@ -608,6 +626,18 @@ impl NetworkConfigExt for NetworkConfig {
             .get_ipv6_public_addr_prefix()
             .map(|prefix| prefix.to_string());
 
+        result.upstream_proxy = config.get_upstream_proxies().into_iter().map(|profile| manage::UpstreamProxyConfig {
+            name: profile.name,
+            server: profile.server,
+            port: profile.port,
+            headers: profile.headers,
+            r#type: profile.r#type,
+            username: profile.username,
+            password: profile.password,
+            user_id: profile.user_id,
+            tls_server_name: profile.tls_server_name,
+            allow_insecure: profile.allow_insecure,
+        }).collect();
         let peers = config.get_peers();
         result.networking_method = Some(NetworkingMethod::Manual as i32);
         if !peers.is_empty() {
@@ -713,6 +743,112 @@ mod tests {
 
     use super::*;
     use easytier_proto::common::Flags;
+
+    #[test]
+    fn upstream_proxy_profiles_round_trip_and_redact() {
+        let input = r#"
+[[upstream_proxy]]
+name = "relay-1"
+server = "proxy.example.com"
+port = 8080
+type = "http"
+username = "fixture-user"
+password = "fixture-password"
+
+[upstream_proxy.headers]
+X-Example = "fixture-secret"
+
+[[peer]]
+uri = "tcp://home.example.com:11010?upstream_proxy=relay-1"
+"#;
+        let config = TomlConfigLoader::new_from_str(input).unwrap();
+        let api = NetworkConfig::new_from_config(&config).unwrap();
+        assert_eq!(api.upstream_proxy.len(), 1);
+        assert_eq!(api.upstream_proxy[0].headers["X-Example"], "fixture-secret");
+        assert!(!format!("{api:?}").contains("fixture-secret"));
+        assert!(!format!("{api:?}").contains("fixture-password"));
+        assert_eq!(api.upstream_proxy[0].password.as_deref(), Some("fixture-password"));
+        let restored = api.gen_config().unwrap();
+        assert_eq!(config.get_upstream_proxies(), restored.get_upstream_proxies());
+        assert_eq!(config.get_peers(), restored.get_peers());
+        // Exercise the actual running-instance management RPC projection,
+        // not just the form/TOML conversion.
+        #[cfg(feature = "web-client")]
+        {
+            let projected = super::super::api::network_config_from_toml(&restored);
+            assert_eq!(projected.upstream_proxy, api.upstream_proxy);
+            assert_eq!(projected.peer_urls, api.peer_urls);
+            assert_eq!(projected.peers, api.peers);
+            let json = serde_json::to_value(&projected).unwrap();
+            let readback: NetworkConfig = serde_json::from_value(json).unwrap();
+            let saved_again = readback.gen_config().unwrap();
+            assert_eq!(saved_again.get_upstream_proxies(), config.get_upstream_proxies());
+            assert_eq!(saved_again.get_peers(), config.get_peers());
+
+            // Deletion must also round-trip, rather than resurrecting old profiles.
+            let mut cleared = readback;
+            cleared.upstream_proxy.clear();
+            cleared.peer_urls.clear();
+            cleared.peers.clear();
+            let cleared = cleared.gen_config().unwrap();
+            assert!(super::super::api::network_config_from_toml(&cleared).upstream_proxy.is_empty());
+        }
+        #[cfg(feature = "config-write")]
+        {
+            assert!(!restored.dump_redacted().contains("fixture-secret"));
+            assert!(!restored.dump_redacted().contains("fixture-password"));
+            assert!(restored.dump().contains("fixture-secret"));
+        }
+        assert!(TomlConfigLoader::new_from_str("[[peer]]\nuri='tcp://home.example:11010?upstream_proxy=missing'").is_err());
+    }
+
+    #[cfg(feature = "endpoint-discovery")]
+    #[test]
+    fn upstream_proxy_protocol_fields_round_trip() {
+        let input = r#"
+[[upstream_proxy]]
+name = "tls"
+type = "https"
+server = "proxy.example"
+port = 443
+tls_server_name = "proxy.example"
+allow_insecure = true
+
+[[upstream_proxy]]
+name = "socks"
+type = "socks5"
+server = "proxy.example"
+port = 1080
+username = "fixture-user"
+password = "fixture-password"
+
+[[upstream_proxy]]
+name = "socks4a"
+type = "socks4a"
+server = "proxy.example"
+port = 1080
+user_id = "fixture-id"
+
+[[peer]]
+uri = "tcp://home.example:11010?upstream_proxy=tls"
+"#;
+        let original = TomlConfigLoader::new_from_str(input).unwrap();
+        let api = NetworkConfig::new_from_config(&original).unwrap();
+        let restored = api.gen_config().unwrap();
+        assert_eq!(restored.get_upstream_proxies(), original.get_upstream_proxies());
+        #[cfg(feature = "web-client")]
+        {
+            let projected = super::super::api::network_config_from_toml(&restored);
+            let json = serde_json::to_value(&projected).unwrap();
+            let readback: NetworkConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(readback.gen_config().unwrap().get_upstream_proxies(), original.get_upstream_proxies());
+        }
+        #[cfg(feature = "config-write")]
+        {
+            assert!(!restored.dump_redacted().contains("fixture-password"));
+            assert!(!restored.dump_redacted().contains("fixture-id"));
+        }
+    }
 
     #[test]
     fn dns_records_survive_toml_and_form_edits() {

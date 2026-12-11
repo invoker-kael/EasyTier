@@ -811,3 +811,36 @@ disable_relay_data: Disable Data Relay
 disable_relay_data_help: Do not relay data packets for other peers, so this node carries no traffic it did not originate.
 prefer_peer_relay: Prefer Peer Relay
 prefer_peer_relay_help: Prefer a credential peer that already relays to a destination over advertising another direct edge to the same destination.
+
+http_connect_proxy: "HTTP CONNECT upstream proxy (optional)"
+http_connect_proxy_help: "For this TCP peer only. Use an authorized http://host:port without credentials. Leave blank for direct connection."
+
+upstream_proxy_profile: "Upstream proxy profile"
+upstream_proxy_none: "None / direct or URL proxy"
+upstream_proxy_missing: "Missing profile"
+upstream_proxy_profiles: "Upstream proxy profiles"
+upstream_proxy_add: "Add proxy"
+upstream_proxy_profiles_help: "Create an authorized proxy profile, then select it for a TCP peer. Only HTTPS encrypts the proxy handshake."
+upstream_proxy_name: "Name"
+upstream_proxy_server: "Proxy server"
+upstream_proxy_headers: "Custom HTTP headers"
+upstream_proxy_add_header: "Add header"
+upstream_proxy_header_name: "Header name"
+upstream_proxy_header_value: "Header value"
+upstream_proxy_headers_help: "Host defaults to the TCP peer. Add a Host header only if required by your authorized proxy. Values are stored in configuration."
+upstream_proxy_remove: "Remove"
+upstream_proxy_in_use: "Remove the peer reference first."
+upstream_proxy_invalid_name: "Use a unique name with letters, numbers, _ or -."
+upstream_proxy_invalid_header: "Invalid, duplicate or reserved HTTP header."
+
+upstream_proxy_protocol: "Proxy protocol"
+upstream_proxy_auth: "Username and password authentication"
+upstream_proxy_username: "Username"
+upstream_proxy_password: "Password"
+upstream_proxy_user_id: "User ID"
+upstream_proxy_tls_server_name: "TLS server name (SNI)"
+upstream_proxy_allow_insecure: "Allow insecure certificates"
+upstream_proxy_insecure_warning: "Certificate chain and hostname verification are disabled. Use only with a trusted self-signed proxy; vulnerable to interception."
+upstream_proxy_switch_confirm: "Switching protocol removes incompatible authentication, TLS or header settings. Continue?"
+upstream_proxy_socks4_dns: "SOCKS4 resolves the target locally and supports IPv4 only."
+upstream_proxy_socks4a_dns: "SOCKS4a resolves target domains on the proxy; IPv6 targets are not supported."

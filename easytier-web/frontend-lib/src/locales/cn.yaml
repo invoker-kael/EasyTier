@@ -811,3 +811,36 @@ disable_relay_data: 不转发数据
 disable_relay_data_help: 不转发其他节点的数据包，本节点不承载自身以外的流量。
 prefer_peer_relay: 优先凭证节点转发
 prefer_peer_relay_help: 优先通过已经转发到目标节点的凭证节点转发，而不是为同一目标再通告一条直连路径。
+
+http_connect_proxy: "HTTP CONNECT 前置代理（可选）"
+http_connect_proxy_help: "仅用于该 TCP Peer。填写已授权的 http://host:port，不支持在 URL 中填写凭据。留空则直连。"
+
+upstream_proxy_profile: "前置代理配置"
+upstream_proxy_none: "无 / 直连或直接填写代理 URL"
+upstream_proxy_missing: "配置不存在"
+upstream_proxy_profiles: "前置代理配置"
+upstream_proxy_add: "添加代理"
+upstream_proxy_profiles_help: "创建有使用权限的代理配置，再为 TCP 节点选择。仅 HTTPS 加密代理握手。"
+upstream_proxy_name: "名称"
+upstream_proxy_server: "代理服务器"
+upstream_proxy_headers: "自定义 HTTP 请求头"
+upstream_proxy_add_header: "添加请求头"
+upstream_proxy_header_name: "请求头名称"
+upstream_proxy_header_value: "请求头值"
+upstream_proxy_headers_help: "Host 默认使用 TCP 节点地址；若已授权的代理要求自定义 Host，可添加该请求头。请求头值保存在配置中。"
+upstream_proxy_remove: "删除"
+upstream_proxy_in_use: "请先解除节点对该代理的引用。"
+upstream_proxy_invalid_name: "名称须唯一，只能使用字母、数字、下划线或连字符。"
+upstream_proxy_invalid_header: "请求头无效、重复或属于保留字段。"
+
+upstream_proxy_protocol: "代理协议"
+upstream_proxy_auth: "启用用户名和密码认证"
+upstream_proxy_username: "用户名"
+upstream_proxy_password: "密码"
+upstream_proxy_user_id: "用户 ID"
+upstream_proxy_tls_server_name: "TLS 服务器名称 (SNI)"
+upstream_proxy_allow_insecure: "允许不安全证书"
+upstream_proxy_insecure_warning: "已禁用证书链及主机名校验。仅用于可信的自签名代理，存在中间人攻击风险。"
+upstream_proxy_switch_confirm: "切换协议会移除不兼容的认证、TLS 或请求头配置。是否继续？"
+upstream_proxy_socks4_dns: "SOCKS4 在本地解析目标地址，仅支持 IPv4。"
+upstream_proxy_socks4a_dns: "SOCKS4a 由代理解析目标域名，不支持 IPv6 目标。"

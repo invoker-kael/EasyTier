@@ -97,6 +97,8 @@ pub trait ConfigLoader: Send + Sync {
 
     fn get_peers(&self) -> Vec<PeerConfig>;
     fn set_peers(&self, peers: Vec<PeerConfig>);
+    fn get_upstream_proxies(&self) -> Vec<super::upstream_proxy::UpstreamProxyConfig>;
+    fn set_upstream_proxies(&self, profiles: Vec<super::upstream_proxy::UpstreamProxyConfig>);
 
     fn get_listeners(&self) -> Option<Vec<url::Url>>;
     fn set_listeners(&self, listeners: Vec<url::Url>);
@@ -431,6 +433,8 @@ struct Config {
     exit_nodes: Option<Vec<IpAddr>>,
 
     peer: Option<Vec<PeerConfig>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upstream_proxy: Vec<super::upstream_proxy::UpstreamProxyConfig>,
     proxy_network: Option<Vec<ProxyNetworkConfig>>,
 
     vpn_portal_config: Option<VpnPortalConfig>,
@@ -530,6 +534,16 @@ impl TomlConfig {
     #[cfg(feature = "config-write")]
     fn redact_secrets(config: &mut Config) {
         const REDACTED: &str = "<redacted>";
+        for profile in &mut config.upstream_proxy {
+            for secret in [&mut profile.username, &mut profile.password, &mut profile.user_id] {
+                if secret.is_some() {
+                    *secret = Some(REDACTED.to_owned());
+                }
+            }
+            for value in profile.headers.values_mut() {
+                *value = REDACTED.to_owned();
+            }
+        }
 
         if let Some(secret) = config
             .network_identity
@@ -584,6 +598,9 @@ impl TomlConfig {
         config_str: &str,
     ) -> Result<Self, anyhow::Error> {
         let mut config = toml::de::from_str::<Config>(config_str).map_err(|err| {
+            if config_str.contains("upstream_proxy") {
+                return anyhow::anyhow!("invalid TOML configuration containing upstream proxy profiles; details omitted to protect header values");
+            }
             let message = format_toml_parse_error(source_name, config_str, &err);
             anyhow::Error::new(err).context(message)
         })?;
@@ -597,6 +614,10 @@ impl TomlConfig {
     }
 
     fn new_from_config(mut config: Config) -> Result<Self, anyhow::Error> {
+        super::upstream_proxy::validate_profiles(&config.upstream_proxy)?;
+        for peer in config.peer.iter().flatten() {
+            crate::connectivity::manual::validate_peer_proxy(&peer.uri, &config.upstream_proxy)?;
+        }
         if let Some(dns) = &config.dns {
             super::dns::compile_dns(dns)?;
         }
@@ -884,6 +905,14 @@ impl ConfigLoader for TomlConfig {
 
     fn set_peers(&self, peers: Vec<PeerConfig>) {
         self.config.lock().unwrap().peer = Some(peers);
+    }
+
+    fn get_upstream_proxies(&self) -> Vec<super::upstream_proxy::UpstreamProxyConfig> {
+        self.config.lock().unwrap().upstream_proxy.clone()
+    }
+
+    fn set_upstream_proxies(&self, profiles: Vec<super::upstream_proxy::UpstreamProxyConfig>) {
+        self.config.lock().unwrap().upstream_proxy = profiles;
     }
 
     fn get_listeners(&self) -> Option<Vec<url::Url>> {

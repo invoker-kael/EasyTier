@@ -1,4 +1,5 @@
 pub mod discovery;
+mod http_proxy;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -51,11 +52,19 @@ fn is_manual_endpoint_scheme(scheme: &str) -> bool {
 
 /// Checks supported connector and discovery schemes without resolving the URL.
 pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
+    http_proxy::has_proxy(url)?;
     if ManualTransport::from_url(url).is_ok() || is_manual_endpoint_scheme(url.scheme()) {
         Ok(())
     } else {
         anyhow::bail!("unsupported core manual connector URL: {url}")
     }
+}
+
+pub(crate) fn validate_peer_proxy(
+    url: &Url,
+    profiles: &[crate::config::upstream_proxy::UpstreamProxyConfig],
+) -> anyhow::Result<()> {
+    http_proxy::resolve_proxy(url, profiles).map(|_| ())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +191,7 @@ where
         ip_version: IpVersion,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
         validate_manual_url(&requested_url)?;
-        let endpoint = resolve_manual_endpoint(
+        let mut endpoint = resolve_manual_endpoint(
             self.endpoint_resolver.as_ref(),
             convert_idn_to_ascii(requested_url.clone())?,
         )
@@ -200,7 +209,13 @@ where
             ));
         }
 
-        if let Some(tunnel) = self.host.connect_external_tunnel(&endpoint.url).await? {
+        let proxy = http_proxy::resolve_proxy(&endpoint.url, &self.options.upstream_proxies)?;
+        if proxy.is_some() && requested_url.scheme() != "tcp" {
+            anyhow::bail!("HTTP proxy must be explicitly configured on a TCP peer");
+        }
+        if proxy.is_none()
+            && let Some(tunnel) = self.host.connect_external_tunnel(&endpoint.url).await?
+        {
             return Ok(apply_resolved_endpoint_info(
                 tunnel,
                 requested_url,
@@ -215,13 +230,60 @@ where
             );
         }
 
+        let dial_url = proxy.as_ref().map(|proxy| &proxy.url).unwrap_or(&endpoint.url);
         let transport = ManualTransport::from_url(&endpoint.url)?;
-        let connected = if transport == ManualTransport::ByteStream {
+        let connected = if proxy.is_some() {
+            // Standalone connectors also need a deterministic address fallback.
+            let started_at = Instant::now();
+            let timeout = self.options.endpoint_discovery_timeout;
+            let mut addrs = with_timeout_budget(
+                "HTTP proxy DNS",
+                started_at,
+                timeout,
+                resolve_url_addrs(
+                    dial_url,
+                    80,
+                    self.options.socket_context(transport, ip_version),
+                    self.dns.as_ref(),
+                ),
+            )
+            .await?;
+            addrs.sort_by_key(|addr| addr.is_ipv6());
+            addrs.dedup();
+            let mut last_error = anyhow::anyhow!("no usable HTTP proxy address");
+            let mut connection = None;
+            let attempt_timeout = (timeout / (addrs.len().max(1) as u32))
+                .max(Duration::from_millis(1));
+            for addr in addrs {
+                match with_timeout_budget(
+                    "HTTP proxy TCP connect",
+                    Instant::now(),
+                    attempt_timeout,
+                    connect_resolved(
+                        self.host.clone(),
+                        transport,
+                        addr,
+                        Vec::new(),
+                        self.options.tcp_bind.clone(),
+                        self.options.udp_bind.clone(),
+                    ),
+                )
+                .await
+                {
+                    Ok(connected) => {
+                        connection = Some(connected);
+                        break;
+                    }
+                    Err(error) => last_error = error,
+                }
+            }
+            connection.ok_or(last_error)?
+        } else if transport == ManualTransport::ByteStream {
             ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
         } else {
             let remote_addr = resolve_url_addrs(
-                &endpoint.url,
-                manual_default_port(&endpoint.url),
+                dial_url,
+                manual_default_port(dial_url),
                 self.options.socket_context(transport, ip_version),
                 self.dns.as_ref(),
             )
@@ -240,10 +302,22 @@ where
             .await?
         };
 
-        let tunnel = self
-            .protocol
-            .upgrade_client(connected, endpoint.url)
-            .await?;
+        let tunnel = if let Some(proxy) = &proxy {
+            let ConnectedTransport::Tcp(socket) = connected else {
+                anyhow::bail!("upstream proxy requires a TCP transport");
+            };
+            let tunnel = with_timeout_budget(
+                "upstream proxy handshake",
+                Instant::now(),
+                self.options.endpoint_discovery_timeout,
+                http_proxy::upgrade_proxy(socket, endpoint.url, proxy, self.dns.as_ref(),
+                    self.options.socket_context(transport, ip_version), self.protocol.as_ref()),
+            ).await?;
+            endpoint.tunnel_prefixes.push(proxy.prefix().to_owned());
+            tunnel
+        } else {
+            self.protocol.upgrade_client(connected, endpoint.url).await?
+        };
         Ok(apply_resolved_endpoint_info(
             tunnel,
             requested_url,
@@ -293,6 +367,8 @@ pub struct ManualConnectorOptions {
     pub endpoint_discovery_timeout: Duration,
     pub bind_device: bool,
     pub allow_interface_bind: bool,
+    #[serde(default)]
+    pub upstream_proxies: Vec<crate::config::upstream_proxy::UpstreamProxyConfig>,
     pub tcp_bind: TcpBindOptions,
     pub udp_bind: UdpBindOptions,
 }
@@ -305,6 +381,7 @@ impl Default for ManualConnectorOptions {
             endpoint_discovery_timeout: Duration::from_secs(20),
             bind_device: false,
             allow_interface_bind: true,
+            upstream_proxies: Vec::new(),
             tcp_bind: TcpBindOptions::default(),
             udp_bind: UdpBindOptions::direct_connect(),
         }
@@ -317,7 +394,9 @@ impl ManualConnectorOptions {
         url: &Url,
         protocol: &dyn ClientProtocolUpgrader<TcpSocket>,
     ) -> Duration {
-        if is_manual_endpoint_scheme(url.scheme()) {
+        if is_manual_endpoint_scheme(url.scheme())
+            || http_proxy::has_proxy(url).unwrap_or(false)
+        {
             self.endpoint_discovery_timeout
         } else {
             protocol
@@ -500,6 +579,7 @@ where
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
         validate_manual_url(&url)?;
+        validate_peer_proxy(&url, &self.data.options.upstream_proxies)?;
         let _state_guard = self.data.state.state_lock.lock().unwrap();
         self.data.state.removed.remove(&url);
         if !self.data.state.reconnecting.contains(&url) {
@@ -726,6 +806,11 @@ async fn resolve_reconnect_ip_versions(
     context: SocketContext,
     dns: &dyn DnsResolver,
 ) -> anyhow::Result<Vec<IpVersion>> {
+    if http_proxy::has_proxy(url)? {
+        // The proxy hostname, not the destination, is resolved during each dial.
+        // Never let an unroutable AAAA record abort an otherwise usable A record.
+        return Ok(vec![IpVersion::V4, IpVersion::V6]);
+    }
     if matches!(
         ManualTransport::from_url(url),
         Ok(ManualTransport::ByteStream)
@@ -774,7 +859,9 @@ where
             return Err(error);
         }
     };
-    let ip_versions = match if data.host.supports_external_tunnel(normalized_url.scheme()) {
+    let ip_versions = match if !http_proxy::has_proxy(&normalized_url)?
+        && data.host.supports_external_tunnel(normalized_url.scheme())
+    {
         Ok(vec![IpVersion::Both])
     } else {
         resolve_reconnect_ip_versions(
@@ -827,7 +914,7 @@ async fn reconnect_with_ip_version<H>(
 where
     H: ManualConnectorHost,
 {
-    let endpoint = with_timeout_budget(
+    let mut endpoint = with_timeout_budget(
         "discover",
         started_at,
         connect_timeout,
@@ -837,7 +924,13 @@ where
         ),
     )
     .await?;
-    let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme());
+    let proxy = http_proxy::resolve_proxy(&endpoint.url, &data.options.upstream_proxies)?;
+    if proxy.is_some() && requested_url.scheme() != "tcp" {
+        anyhow::bail!("HTTP proxy must be explicitly configured on a TCP peer");
+    }
+    let dial_url = proxy.as_ref().map(|proxy| &proxy.url).unwrap_or(&endpoint.url);
+    let uses_external_tunnel =
+        proxy.is_none() && data.host.supports_external_tunnel(endpoint.url.scheme());
     if endpoint.url.scheme() != "ring"
         && !uses_external_tunnel
         && !data.protocol.supports_scheme(endpoint.url.scheme())
@@ -857,30 +950,47 @@ where
                 let peer_manager = data.peer_manager.upgrade().ok_or_else(|| {
                     anyhow::anyhow!("peer manager is gone, cannot resolve connector")
                 })?;
-                let remote_addr = resolve_remote_addr(
-                    peer_manager.as_ref(),
-                    data.host.as_ref(),
-                    data.dns.as_ref(),
-                    &endpoint.url,
-                    manual_default_port(&endpoint.url),
-                    data.options.socket_context(transport, ip_version),
-                )
-                .await?;
-                let bind_addrs = if data.options.bind_device
-                    && data.options.allow_interface_bind
-                    && transport.supports_interface_bind()
-                {
-                    collect_bind_addrs(
+                let context = data.options.socket_context(transport, ip_version);
+                let remote_addrs = if proxy.is_some() {
+                    resolve_usable_remote_addrs(
                         peer_manager.as_ref(),
                         data.host.as_ref(),
-                        transport.is_udp(),
-                        remote_addr,
+                        data.dns.as_ref(),
+                        dial_url,
+                        80,
+                        context,
                     )
                     .await?
                 } else {
-                    Vec::new()
+                    vec![resolve_remote_addr(
+                        peer_manager.as_ref(),
+                        data.host.as_ref(),
+                        data.dns.as_ref(),
+                        dial_url,
+                        manual_default_port(dial_url),
+                        context,
+                    )
+                    .await?]
                 };
-                Ok((remote_addr, bind_addrs))
+                let mut candidates = Vec::new();
+                for remote_addr in remote_addrs {
+                    let bind_addrs = if data.options.bind_device
+                        && data.options.allow_interface_bind
+                        && transport.supports_interface_bind()
+                    {
+                        collect_bind_addrs(
+                            peer_manager.as_ref(),
+                            data.host.as_ref(),
+                            transport.is_udp(),
+                            remote_addr,
+                        )
+                        .await?
+                    } else {
+                        Vec::new()
+                    };
+                    candidates.push((remote_addr, bind_addrs));
+                }
+                Ok(candidates)
             })
             .await?,
         ),
@@ -905,25 +1015,58 @@ where
         }
         let transport = transport.expect("non-Ring endpoint should have a transport");
         let connected = match resolved {
-            Some((remote_addr, bind_addrs)) => {
-                interface_connect_pending = !bind_addrs.is_empty();
-                let result = connect_resolved(
-                    data.host.clone(),
-                    transport,
-                    remote_addr,
-                    bind_addrs,
-                    data.options.tcp_bind.clone(),
-                    data.options.udp_bind.clone(),
-                )
-                .await;
-                interface_connect_pending = false;
-                result?
+            Some(candidates) => {
+                let mut last_error = anyhow::anyhow!("no usable remote address");
+                let mut connection = None;
+                let remaining = connect_timeout.saturating_sub(started_at.elapsed());
+                let attempt_timeout = (remaining / (candidates.len().max(1) as u32))
+                    .max(Duration::from_millis(1));
+                for (remote_addr, bind_addrs) in candidates {
+                    interface_connect_pending = !bind_addrs.is_empty();
+                    let result = connect_resolved(
+                        data.host.clone(),
+                        transport,
+                        remote_addr,
+                        bind_addrs,
+                        data.options.tcp_bind.clone(),
+                        data.options.udp_bind.clone(),
+                    );
+                    let result = if proxy.is_some() {
+                        with_timeout_budget("HTTP proxy TCP connect", Instant::now(), attempt_timeout, result).await
+                    } else {
+                        result.await
+                    };
+                    interface_connect_pending = false;
+                    match result {
+                        Ok(connected) => {
+                            if proxy.is_some() {
+                                tracing::info!(%remote_addr, "HTTP proxy TCP connection established");
+                            }
+                            connection = Some(connected);
+                            break;
+                        }
+                        Err(error) => last_error = error,
+                    }
+                }
+                connection.ok_or(last_error)?
             }
             None => {
                 ConnectedTransport::ByteStream(data.host.connect_byte_stream(&endpoint.url).await?)
             }
         };
-        data.protocol.upgrade_client(connected, endpoint.url).await
+        if let Some(proxy) = &proxy {
+            let ConnectedTransport::Tcp(socket) = connected else {
+                anyhow::bail!("upstream proxy requires a TCP transport");
+            };
+            let tunnel = http_proxy::upgrade_proxy(socket, endpoint.url.clone(), proxy,
+                data.dns.as_ref(), data.options.socket_context(transport, ip_version),
+                data.protocol.as_ref()).await?;
+            tracing::info!(target = %endpoint.url, protocol = proxy.kind(), "upstream proxy tunnel established");
+            endpoint.tunnel_prefixes.push(proxy.prefix().to_owned());
+            Ok(tunnel)
+        } else {
+            data.protocol.upgrade_client(connected, endpoint.url).await
+        }
     })
     .await
     .map_err(|error| {
@@ -991,6 +1134,25 @@ where
     H: ManualConnectorHost,
 {
     let ip_version = context.ip_version;
+    resolve_usable_remote_addrs(peer_manager, host, dns, url, default_port, context)
+        .await?
+        .choose(&mut rand::thread_rng())
+        .copied()
+        .ok_or_else(|| TunnelError::NoDnsRecordFound(ip_version).into())
+}
+
+async fn resolve_usable_remote_addrs<H>(
+    peer_manager: &PeerManagerCore,
+    host: &H,
+    dns: &dyn DnsResolver,
+    url: &Url,
+    default_port: u16,
+    context: SocketContext,
+) -> anyhow::Result<Vec<SocketAddr>>
+where
+    H: ManualConnectorHost,
+{
+    let ip_version = context.ip_version;
     let addrs = resolve_url_addrs(url, default_port, context.clone(), dns).await?;
     let mut usable = Vec::new();
     let mut rejected_reason = None;
@@ -1016,7 +1178,10 @@ where
                 ));
             }
             Ok(_) => usable.push(addr),
-            Err(error) => return Err(error),
+            Err(error) => {
+                rejected_reason = Some(format!("IPv6 route unavailable for {v6_addr}: {error}"));
+                continue;
+            }
         }
     }
 
@@ -1026,10 +1191,9 @@ where
         }
         return Err(TunnelError::NoDnsRecordFound(ip_version).into());
     }
-    usable
-        .choose(&mut rand::thread_rng())
-        .copied()
-        .ok_or_else(|| TunnelError::NoDnsRecordFound(ip_version).into())
+    usable.sort_unstable();
+    usable.dedup();
+    Ok(usable)
 }
 
 pub(crate) async fn collect_bind_addrs<H>(
@@ -1405,6 +1569,38 @@ mod tests {
 
         assert_eq!(versions, [IpVersion::Both]);
         assert!(resolver.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_proxy_uses_separate_address_families_without_resolving_peer() {
+        let resolver = StaticDnsResolver {
+            ips: vec!["2001:db8::1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
+            queries: Mutex::new(Vec::new()),
+        };
+        for uri in [
+            "tcp://peer.example:11010?upstream_proxy=relay-1",
+            "tcp://peer.example:11010?http_proxy=http%3A%2F%2Fproxy.example%3A443",
+        ] {
+            let versions = resolve_reconnect_ip_versions(
+                &uri.parse().unwrap(),
+                Duration::from_secs(1),
+                SocketContext::default(),
+                &resolver,
+            )
+            .await
+            .unwrap();
+            assert_eq!(versions, [IpVersion::V4, IpVersion::V6]);
+        }
+        assert!(resolver.queries.lock().unwrap().is_empty());
+        let proxy = "http://proxy.example:443/".parse().unwrap();
+        let v4 = resolve_url_addrs(
+            &proxy, 80, SocketContext::default().with_ip_version(IpVersion::V4), &resolver,
+        ).await.unwrap();
+        assert_eq!(v4, vec!["192.0.2.1:443".parse::<SocketAddr>().unwrap()]);
+        let v6 = resolve_url_addrs(
+            &proxy, 80, SocketContext::default().with_ip_version(IpVersion::V6), &resolver,
+        ).await.unwrap();
+        assert_eq!(v6, vec!["[2001:db8::1]:443".parse::<SocketAddr>().unwrap()]);
     }
 
     #[tokio::test]

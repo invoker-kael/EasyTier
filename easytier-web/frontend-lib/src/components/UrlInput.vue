@@ -8,6 +8,8 @@ import { useI18n } from 'vue-i18n'
 const props = defineProps<{
     placeholder?: string
     protos: { [proto: string]: number }
+    allowHttpProxy?: boolean
+    proxyNames?: string[]
 }>()
 
 const { t } = useI18n()
@@ -77,7 +79,9 @@ const buildUrlValue = (value: ParsedUrlValue, forceDefaultHost = false) => {
     const proto = value.proto || 'tcp'
     const rawHost = (value.host ?? '').trim()
     const host = rawHost || (forceDefaultHost ? defaultHost : '')
-    const path = supportsPath.value ? normalizePath(value.path) : ''
+    const path = supportsPath.value
+        ? normalizePath(value.path)
+        : props.allowHttpProxy && proto === 'tcp' ? value.path : ''
     if (!host) {
         return null
     }
@@ -119,6 +123,49 @@ const isNoPortProto = computed(() => {
 const supportsPath = computed(() => {
     const proto = internalValue.value.proto
     return proto === 'ws' || proto === 'wss' || proto === 'http' || proto === 'https'
+})
+
+const supportsHttpProxy = computed(() => props.allowHttpProxy && internalValue.value.proto === 'tcp')
+
+const splitPeerPath = (path: string) => {
+    const hashIndex = path.indexOf('#')
+    const fragment = hashIndex < 0 ? '' : path.slice(hashIndex)
+    const beforeHash = hashIndex < 0 ? path : path.slice(0, hashIndex)
+    const queryIndex = beforeHash.indexOf('?')
+    return {
+        base: queryIndex < 0 ? beforeHash : beforeHash.slice(0, queryIndex),
+        params: new URLSearchParams(queryIndex < 0 ? '' : beforeHash.slice(queryIndex + 1)),
+        fragment,
+    }
+}
+
+const upstreamProxy = computed({
+    get: () => splitPeerPath(internalValue.value.path).params.get('upstream_proxy') || '',
+    set: (value: string) => {
+        const { base, params, fragment } = splitPeerPath(internalValue.value.path)
+        if (value) {
+            params.set('upstream_proxy', value)
+            params.delete('http_proxy')
+        } else {
+            params.delete('upstream_proxy')
+        }
+        const query = params.toString()
+        internalValue.value.path = base + (query ? `?${query}` : '') + fragment
+    },
+})
+
+const httpProxy = computed({
+    get: () => splitPeerPath(internalValue.value.path).params.get('http_proxy') || '',
+    set: (value: string | undefined) => {
+        const { base, params, fragment } = splitPeerPath(internalValue.value.path)
+        if (value?.trim()) {
+            params.set('http_proxy', value.trim())
+            params.delete('upstream_proxy')
+        }
+        else params.delete('http_proxy')
+        const query = params.toString()
+        internalValue.value.path = base + (query ? `?${query}` : '') + fragment
+    },
 })
 
 const normalizePath = (path: string) => {
@@ -170,6 +217,10 @@ const onProtoChange = (newProto: string) => {
     if (oldDefault !== undefined && internalValue.value.port === oldDefault && newDefault !== undefined) {
         internalValue.value.port = newDefault
     }
+    if (oldProto === 'tcp' && newProto !== 'tcp') {
+        httpProxy.value = ''
+        upstreamProxy.value = ''
+    }
     internalValue.value.proto = newProto
 }
 </script>
@@ -195,6 +246,19 @@ const onProtoChange = (newProto: string) => {
             <!-- Rendered in both responsive branches; keep action slot content free of side effects and duplicate IDs. -->
             <slot name="actions"></slot>
         </InputGroup>
+        <div v-if="supportsHttpProxy" class="http-proxy-full mt-2 gap-1">
+            <label class="text-xs">{{ t('upstream_proxy_profile') }}</label>
+            <select v-model="upstreamProxy" class="border rounded p-2 w-full bg-transparent">
+                <option value="">{{ t('upstream_proxy_none') }}</option>
+                <option v-if="upstreamProxy && !(proxyNames || []).includes(upstreamProxy)" :value="upstreamProxy">{{ upstreamProxy }} ({{ t('upstream_proxy_missing') }})</option>
+                <option v-for="name in proxyNames || []" :key="name" :value="name">{{ name }}</option>
+            </select>
+            <template v-if="!upstreamProxy">
+                <label class="text-xs">{{ t('http_connect_proxy') }}</label>
+                <InputText v-model="httpProxy" placeholder="http://proxy.example.com:8080" fluid />
+                <small class="text-surface-500">{{ t('http_connect_proxy_help') }}</small>
+            </template>
+        </div>
 
         <div
             class="url-input-compact flex justify-between items-center p-2 border rounded w-full min-w-0 overflow-hidden">
@@ -223,6 +287,19 @@ const onProtoChange = (newProto: string) => {
                     <InputNumber v-model="internalValue.port" :format="false" :min="1" :max="65535" class="w-full"
                         :placeholder="String(protos[internalValue.proto] ?? 11010)" />
                 </div>
+                <div v-if="supportsHttpProxy" class="flex flex-col gap-2">
+                    <label class="text-xs">{{ t('upstream_proxy_profile') }}</label>
+            <select v-model="upstreamProxy" class="border rounded p-2 w-full bg-transparent">
+                <option value="">{{ t('upstream_proxy_none') }}</option>
+                <option v-if="upstreamProxy && !(proxyNames || []).includes(upstreamProxy)" :value="upstreamProxy">{{ upstreamProxy }} ({{ t('upstream_proxy_missing') }})</option>
+                <option v-for="name in proxyNames || []" :key="name" :value="name">{{ name }}</option>
+            </select>
+                    <template v-if="!upstreamProxy">
+                        <label>{{ t('http_connect_proxy') }}</label>
+                        <InputText v-model="httpProxy" placeholder="http://proxy.example.com:8080" fluid />
+                        <small>{{ t('http_connect_proxy_help') }}</small>
+                    </template>
+                </div>
                 <div v-if="supportsPath" class="flex flex-col gap-2">
                     <label>{{ t('path') }}</label>
                     <InputText v-model="internalValue.path" placeholder="/mypath" class="w-full" />
@@ -241,7 +318,8 @@ const onProtoChange = (newProto: string) => {
     container-type: inline-size;
 }
 
-.url-input-full {
+.url-input-full,
+.http-proxy-full {
     display: none;
 }
 
@@ -256,6 +334,10 @@ const onProtoChange = (newProto: string) => {
 
     .url-input-compact {
         display: none;
+    }
+    .http-proxy-full {
+        display: flex;
+        flex-direction: column;
     }
 }
 
