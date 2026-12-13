@@ -323,6 +323,11 @@ function removeVpnPortalClient(index: number) {
                     <label for="secure_mode" class="cursor-pointer">{{ t('secure_mode') }}</label>
                     <span class="pi pi-question-circle text-sm" v-tooltip.top="t('secure_mode_hint')"></span>
                   </div>
+                  <details v-if="!hideSecureMode && identityMode === 'secret' && secureModeEnabled">
+                    <summary class="cursor-pointer text-sm">{{ t('credential_manager.storage') }}</summary>
+                    <InputText v-model="curNetwork.credential_file" placeholder="/app/credentials.json" fluid />
+                    <small>{{ t('credential_manager.storage_hint') }}</small>
+                  </details>
                 </div>
                 <div v-if="identityMode === 'secret'" class="flex flex-col gap-2 basis-5/12 grow">
                   <label for="network_secret">{{ t('network_secret') }}</label>

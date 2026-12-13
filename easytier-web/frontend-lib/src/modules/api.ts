@@ -53,7 +53,38 @@ export interface GetNetworkMetasResponse {
     metas: Record<string, NetworkMeta>;
 }
 
+export interface CredentialEntry {
+    credential_id: string;
+    expiry_unix: number | string;
+    groups?: string[];
+    allow_relay?: boolean;
+    allowed_proxy_cidrs?: string[];
+    reusable?: boolean;
+}
+export interface CredentialGrant {
+    credential_id: string;
+    groups: string[];
+    allow_relay: boolean;
+    allowed_proxy_cidrs: string[];
+    reusable: boolean;
+}
+export interface CredentialCreated {
+    credential_id: string;
+    credential_secret: string;
+    expiry_unix: number | string;
+}
+export type CredentialRequest =
+    | { action: 'list' }
+    | ({ action: 'generate'; ttl_seconds: number } & CredentialGrant)
+    | ({ action: 'import'; credential_secret: string; expiry_unix: number } & CredentialGrant)
+    | { action: 'revoke'; credential_id: string };
+export interface CredentialResult {
+    credentials?: CredentialEntry[];
+    created?: CredentialCreated;
+    success?: boolean;
+}
 export interface RemoteClient {
+    credential_manage?(inst_id: string, request: CredentialRequest): Promise<CredentialResult>;
     validate_config(config: NetworkConfig): Promise<ValidateConfigResponse>;
     run_network(config: NetworkConfig, save: boolean): Promise<undefined>;
     get_network_info(inst_id: string): Promise<NetworkInstanceRunningInfo | undefined>;

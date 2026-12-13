@@ -9,6 +9,7 @@ import { latencyMs, lossRate, numericValue, peerConns, udpNatTypeName } from '..
 import { Badge, DataTable, Column, Tag, Chip, Button, Dialog, Timeline, Divider, Card, } from 'primevue';
 import NetworkChart from './NetworkChart.vue';
 import VpnPortalDialog from './VpnPortalDialog.vue';
+import CredentialManager from './CredentialManager.vue';
 
 const props = defineProps<{
   curNetworkInst: NetworkInstance | null,
@@ -301,6 +302,8 @@ const dialogContent = ref<any>('')
 const dialogHeader = ref('event_log')
 const vpnPortalVisible = ref(false)
 const networkConfig = ref<NetworkConfig>()
+const credentialsVisible = ref(false)
+const credentialsAvailable = computed(() => props.curNetworkInst?.running && !!props.api.credential_manage && networkConfig.value?.secure_mode?.enabled === true)
 const vpnPortalEnabled = computed(() => props.curNetworkInst?.running
   && networkConfig.value?.vpn_portal_config !== undefined
   && networkConfig.value.vpn_portal_config.enabled !== false)
@@ -308,6 +311,7 @@ const vpnPortalEnabled = computed(() => props.curNetworkInst?.running
 watch(() => props.curNetworkInst?.instance_id, async (instanceId, _, onCleanup) => {
   let active = true
   vpnPortalVisible.value = false
+  credentialsVisible.value = false
   networkConfig.value = undefined
   if (!instanceId) return
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
@@ -354,6 +358,9 @@ function showEventLogs() {
       </Timeline>
     </Dialog>
 
+    <CredentialManager v-if="credentialsVisible && curNetworkInst && credentialsAvailable && networkConfig"
+      :key="curNetworkInst.instance_id" :instance="curNetworkInst" :api="api" :config="networkConfig"
+      :readonly="readonly" @close="credentialsVisible = false" />
     <VpnPortalDialog v-if="vpnPortalVisible && curNetworkInst && vpnPortalEnabled" :key="curNetworkInst.instance_id"
       :instance="curNetworkInst" :api="api" :readonly="readonly" @close="vpnPortalVisible = false" />
 
@@ -398,7 +405,8 @@ function showEventLogs() {
                 class="mr-2 mt-2 text-sm" />
             </div>
 
-            <div v-if="myNodeInfo" class="m-0 flex flex-row justify-center gap-x-5 text-sm">
+            <div v-if="myNodeInfo" class="m-0 flex flex-row flex-wrap justify-center gap-2 text-sm">
+              <Button v-if="credentialsAvailable" severity="info" icon="pi pi-key" :label="t('credential_manager.title')" @click="credentialsVisible = true" />
               <Button v-if="vpnPortalEnabled" severity="info" :label="t('vpn_portal_devices')" @click="vpnPortalVisible = true" />
               <Button severity="info" :label="t('show_event_log')" @click="showEventLogs" />
             </div>

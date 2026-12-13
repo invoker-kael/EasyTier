@@ -1,7 +1,7 @@
 name: HTTP CONNECT prototype checks
 on:
   push:
-    branches: [feature/http-connect-peer, feature/upstream-proxy-protocols]
+    branches: [feature/http-connect-peer, feature/upstream-proxy-protocols, feature/credential-manager-ui]
   workflow_dispatch:
 permissions:
   contents: read
@@ -146,7 +146,7 @@ jobs:
 
   publish-test:
     name: Publish isolated GitHub prerelease
-    if: github.ref == 'refs/heads/feature/http-connect-peer' || github.ref == 'refs/heads/feature/upstream-proxy-protocols'
+    if: github.ref == 'refs/heads/feature/http-connect-peer' || github.ref == 'refs/heads/feature/upstream-proxy-protocols' || github.ref == 'refs/heads/feature/credential-manager-ui'
     needs: [docker-test, android-test]
     runs-on: ubuntu-24.04
     permissions:
@@ -167,6 +167,7 @@ jobs:
           SHORT_SHA="${GITHUB_SHA:0:8}"
           PREFIX=http-connect-test
           if [[ "$GITHUB_REF_NAME" == "feature/upstream-proxy-protocols" ]]; then PREFIX=upstream-proxy-test; fi
+          if [[ "$GITHUB_REF_NAME" == "feature/credential-manager-ui" ]]; then PREFIX=credential-manager-test; fi
           echo "TEST_TAG=${PREFIX}-${SHORT_SHA}" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=v2.7.1-${PREFIX}.${SHORT_SHA}" >> "$GITHUB_ENV"
       - name: Validate test artifacts
@@ -199,7 +200,7 @@ jobs:
 
   publish-docker-test:
     name: Publish Docker test tag independently of Android
-    if: github.ref == 'refs/heads/feature/http-connect-peer' || github.ref == 'refs/heads/feature/upstream-proxy-protocols'
+    if: github.ref == 'refs/heads/feature/http-connect-peer' || github.ref == 'refs/heads/feature/upstream-proxy-protocols' || github.ref == 'refs/heads/feature/credential-manager-ui'
     needs: [docker-test]
     runs-on: ubuntu-24.04
     permissions:
@@ -214,6 +215,7 @@ jobs:
         run: |
           PREFIX=http-connect-test
           if [[ "$GITHUB_REF_NAME" == "feature/upstream-proxy-protocols" ]]; then PREFIX=upstream-proxy-test; fi
+          if [[ "$GITHUB_REF_NAME" == "feature/credential-manager-ui" ]]; then PREFIX=credential-manager-test; fi
           echo "TEST_TAG=${PREFIX}-${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
       - name: Load isolated test image
         shell: bash

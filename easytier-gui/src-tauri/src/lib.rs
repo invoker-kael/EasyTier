@@ -17,6 +17,8 @@ use easytier::instance::factory::{
 };
 use easytier::proto::api::config::{ConfigPatchAction, VpnPortalClientPatch};
 use easytier::proto::api::instance::{
+    CredentialManageRpc, CredentialManageRpcClientFactory, GenerateCredentialRequest,
+    ListCredentialsRequest, RevokeCredentialRequest, UpsertCredentialRequest,
     GetVpnPortalInfoRequest, InstanceIdentifier, VpnPortalInfo, VpnPortalRpc,
     VpnPortalRpcClientFactory, instance_identifier,
 };
@@ -161,6 +163,62 @@ async fn collect_network_info(
         .handle_collect_network_info(manager::GuiHost(app), Some(vec![instance_id]))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn manage_credential(
+    app: AppHandle,
+    instance_id: String,
+    mut request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let id = instance_id.parse::<Uuid>().map_err(|e| e.to_string())?;
+    let action = request.get("action").and_then(|v| v.as_str())
+        .ok_or("missing credential action")?.to_owned();
+    let manager = get_client_manager!()?;
+    if action != "list" {
+        let (config, source) = manager
+            .handle_get_network_config_with_source(manager::GuiHost(app), id)
+            .await.map_err(|e| e.to_string())?;
+        if source == easytier_core::config::toml::ConfigSource::Web {
+            return Err("Manage Web-owned credentials in the Web Console".into());
+        }
+        if !config.secure_mode.as_ref().is_some_and(|mode| mode.enabled) {
+            return Err("Secure mode required".into());
+        }
+        if !config.credential_file.as_ref().is_some_and(|path| !path.trim().is_empty()) {
+            return Err("Configure a persistent credential file first".into());
+        }
+    }
+    request.as_object_mut().ok_or("invalid credential request")?.remove("action");
+    let instance = Some(InstanceIdentifier { selector: Some(instance_identifier::Selector::Id(id.into())) });
+    let client = manager.rpc_manager.rpc_client()
+        .scoped_client::<CredentialManageRpcClientFactory<BaseController>>(1, 1, "".to_string());
+    match action.as_str() {
+        "list" => {
+            let response = client.list_credentials(BaseController::default(), ListCredentialsRequest { instance })
+                .await.map_err(|_| "credential listing failed")?;
+            serde_json::to_value(response).map_err(|e| e.to_string())
+        }
+        "generate" => {
+            let mut req: GenerateCredentialRequest = serde_json::from_value(request).map_err(|_| "invalid credential request")?;
+            req.instance = instance;
+            let response = client.generate_credential(BaseController::default(), req).await.map_err(|_| "credential generation failed")?;
+            Ok(serde_json::json!({ "created": response }))
+        }
+        "import" => {
+            let mut req: UpsertCredentialRequest = serde_json::from_value(request).map_err(|_| "invalid credential request")?;
+            req.instance = instance;
+            let response = client.upsert_credential(BaseController::default(), req).await.map_err(|_| "credential import failed")?;
+            Ok(serde_json::json!({ "success": response.changed }))
+        }
+        "revoke" => {
+            let mut req: RevokeCredentialRequest = serde_json::from_value(request).map_err(|_| "invalid credential request")?;
+            req.instance = instance;
+            let response = client.revoke_credential(BaseController::default(), req).await.map_err(|_| "credential revocation failed")?;
+            Ok(serde_json::json!({ "success": response.success }))
+        }
+        _ => Err("unknown credential action".into()),
+    }
 }
 
 #[tauri::command]
@@ -1063,6 +1121,7 @@ pub fn run_gui() -> std::process::ExitCode {
             generate_network_config,
             run_network_instance,
             collect_network_info,
+            manage_credential,
             get_vpn_portal_info,
             patch_vpn_portal_clients,
             set_logging_level,

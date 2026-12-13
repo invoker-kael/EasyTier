@@ -72,6 +72,10 @@ export async function collectNetworkInfo(instanceId: string) {
   return await invoke<Api.CollectNetworkInfoResponse>('collect_network_info', { instanceId })
 }
 
+export async function manageCredential(instanceId: string, request: Api.CredentialRequest) {
+  return invoke<Api.CredentialResult>('manage_credential', { instanceId, request })
+}
+
 export async function getVpnPortalInfo(instanceId: string) {
   const info = await invoke<NetworkTypes.VpnPortalInfo | undefined>('get_vpn_portal_info', { instanceId })
   return info ? NetworkTypes.normalizeVpnPortalInfo(info) : undefined
