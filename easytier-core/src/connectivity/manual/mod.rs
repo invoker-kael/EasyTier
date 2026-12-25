@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use dashmap::DashSet;
 use percent_encoding::percent_decode_str;
 use quanta::Instant;
-use rand::seq::SliceRandom;
+use rand::{Rng, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -22,6 +22,7 @@ use url::Url;
 use crate::tunnel::ring::RingTunnelRegistry;
 use crate::{
     connectivity::{
+        dial::{ClientDial, IpTransport},
         protocol::{ClientProtocolUpgrader, ProtocolTransport, protocol_transport},
         transport::{self, ConnectedByteStream, ConnectedTransport, UdpSessionMode},
     },
@@ -232,8 +233,7 @@ where
 
         let dial_url = proxy.as_ref().map(|proxy| &proxy.url).unwrap_or(&endpoint.url);
         let transport = ManualTransport::from_url(&endpoint.url)?;
-        let connected = if proxy.is_some() {
-            // Standalone connectors also need a deterministic address fallback.
+        let tunnel = if let Some(proxy) = &proxy {
             let started_at = Instant::now();
             let timeout = self.options.endpoint_discovery_timeout;
             let mut addrs = with_timeout_budget(
@@ -277,32 +277,7 @@ where
                     Err(error) => last_error = error,
                 }
             }
-            connection.ok_or(last_error)?
-        } else if transport == ManualTransport::ByteStream {
-            ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
-        } else {
-            let remote_addr = resolve_url_addrs(
-                dial_url,
-                manual_default_port(dial_url),
-                self.options.socket_context(transport, ip_version),
-                self.dns.as_ref(),
-            )
-            .await?
-            .choose(&mut rand::thread_rng())
-            .copied()
-            .ok_or(TunnelError::NoDnsRecordFound(ip_version))?;
-            connect_resolved(
-                self.host.clone(),
-                transport,
-                remote_addr,
-                Vec::new(),
-                self.options.tcp_bind.clone(),
-                self.options.udp_bind.clone(),
-            )
-            .await?
-        };
-
-        let tunnel = if let Some(proxy) = &proxy {
+            let connected = connection.ok_or(last_error)?;
             let ConnectedTransport::Tcp(socket) = connected else {
                 anyhow::bail!("upstream proxy requires a TCP transport");
             };
@@ -310,13 +285,42 @@ where
                 "upstream proxy handshake",
                 Instant::now(),
                 self.options.endpoint_discovery_timeout,
-                http_proxy::upgrade_proxy(socket, endpoint.url, proxy, self.dns.as_ref(),
-                    self.options.socket_context(transport, ip_version), self.protocol.as_ref()),
-            ).await?;
+                http_proxy::upgrade_proxy(
+                    socket,
+                    endpoint.url.clone(),
+                    proxy,
+                    self.dns.as_ref(),
+                    self.options.socket_context(transport, ip_version),
+                    self.protocol.as_ref(),
+                ),
+            )
+            .await?;
             endpoint.tunnel_prefixes.push(proxy.prefix().to_owned());
             tunnel
+        } else if transport == ManualTransport::ByteStream {
+            let stream = self.host.connect_byte_stream(&endpoint.url).await?;
+            self.protocol
+                .upgrade_client(ConnectedTransport::ByteStream(stream), endpoint.url)
+                .await?
         } else {
-            self.protocol.upgrade_client(connected, endpoint.url).await?
+            let remote_addr = resolve_url_addrs(
+                &endpoint.url,
+                manual_default_port(&endpoint.url),
+                self.options.socket_context(transport, ip_version),
+                self.dns.as_ref(),
+            )
+            .await?
+            .choose(&mut rand::thread_rng())
+            .copied()
+            .ok_or(TunnelError::NoDnsRecordFound(ip_version))?;
+            ClientDial::new(self.host.clone(), self.protocol.as_ref())
+                .connect(
+                    self.options.ip_transport(transport)?,
+                    remote_addr,
+                    Vec::new(),
+                    endpoint.url,
+                )
+                .await?
         };
         Ok(apply_resolved_endpoint_info(
             tunnel,
@@ -405,6 +409,16 @@ impl ManualConnectorOptions {
         }
     }
 
+    fn ip_transport(&self, transport: ManualTransport) -> anyhow::Result<IpTransport<'_>> {
+        match transport {
+            ManualTransport::Tcp(purpose) => Ok(IpTransport::Tcp(purpose, &self.tcp_bind)),
+            ManualTransport::Udp(mode) => Ok(IpTransport::Udp(mode, &self.udp_bind)),
+            ManualTransport::ByteStream => {
+                anyhow::bail!("external byte streams do not use an IP transport address")
+            }
+        }
+    }
+
     pub(crate) fn socket_context(
         &self,
         transport: ManualTransport,
@@ -421,17 +435,24 @@ impl ManualConnectorOptions {
 
 struct RetryBackoff {
     retry_at: time::Instant,
-    delay: Duration,
+    base_delay: Duration,
 }
 
 impl RetryBackoff {
     fn after_failure(previous: Option<&Self>, interval: Duration) -> Self {
-        let delay = previous
-            .map_or(interval, |previous| previous.delay.saturating_mul(2))
+        let base_delay = previous
+            .map_or(interval, |previous| previous.base_delay.saturating_mul(2))
             .min(MAX_RECONNECT_DELAY);
+        // Jitter only the deadline. At the cap, spread retries over the last quarter.
+        let range = if base_delay == MAX_RECONNECT_DELAY {
+            MAX_RECONNECT_DELAY * 3 / 4..=MAX_RECONNECT_DELAY
+        } else {
+            base_delay..=(base_delay * 2).min(MAX_RECONNECT_DELAY)
+        };
+        let delay = rand::thread_rng().gen_range(range);
         Self {
             retry_at: time::Instant::now() + delay,
-            delay,
+            base_delay,
         }
     }
 }
@@ -734,10 +755,20 @@ fn take_dead_connectors_for_reconnect(
 }
 
 fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
-    peer_manager.get_peer_map().is_client_url_alive(url)
-        || peer_manager
-            .get_foreign_network_client()
-            .is_client_url_alive(url)
+    configured_or_dialed_url_is_alive(url, |url| {
+        peer_manager.get_peer_map().is_client_url_alive(url)
+            || peer_manager
+                .get_foreign_network_client()
+                .is_client_url_alive(url)
+    })
+}
+
+// A connection is registered under the URL its tunnel dialed. That is the configured URL after
+// `convert_idn_to_ascii`, which lower-cases and punycodes the host, so `tcp://Peer.Example` is
+// registered as `tcp://peer.example`; a resolved endpoint registers the configured URL itself.
+fn configured_or_dialed_url_is_alive(url: &Url, is_alive: impl Fn(&Url) -> bool) -> bool {
+    is_alive(url)
+        || convert_idn_to_ascii(url.clone()).is_ok_and(|dialed| dialed != *url && is_alive(&dialed))
 }
 
 async fn resolve_manual_endpoint(
@@ -999,7 +1030,7 @@ where
         url: requested_url.clone(),
     });
 
-    let mut interface_connect_pending = false;
+    let mut dial = ClientDial::new(data.host.clone(), data.protocol.as_ref());
     let tunnel = with_timeout_budget("connect", started_at, connect_timeout, async {
         if endpoint.url.scheme() == "ring" {
             return connect_ring_tunnel(&data.ring_registry, &endpoint.url);
@@ -1014,63 +1045,79 @@ where
                 });
         }
         let transport = transport.expect("non-Ring endpoint should have a transport");
-        let connected = match resolved {
-            Some(candidates) => {
-                let mut last_error = anyhow::anyhow!("no usable remote address");
-                let mut connection = None;
-                let remaining = connect_timeout.saturating_sub(started_at.elapsed());
-                let attempt_timeout = (remaining / (candidates.len().max(1) as u32))
-                    .max(Duration::from_millis(1));
-                for (remote_addr, bind_addrs) in candidates {
-                    interface_connect_pending = !bind_addrs.is_empty();
-                    let result = connect_resolved(
-                        data.host.clone(),
-                        transport,
-                        remote_addr,
-                        bind_addrs,
-                        data.options.tcp_bind.clone(),
-                        data.options.udp_bind.clone(),
-                    );
-                    let result = if proxy.is_some() {
-                        with_timeout_budget("HTTP proxy TCP connect", Instant::now(), attempt_timeout, result).await
-                    } else {
-                        result.await
-                    };
-                    interface_connect_pending = false;
-                    match result {
-                        Ok(connected) => {
-                            if proxy.is_some() {
-                                tracing::info!(%remote_addr, "HTTP proxy TCP connection established");
-                            }
-                            connection = Some(connected);
-                            break;
-                        }
-                        Err(error) => last_error = error,
-                    }
-                }
-                connection.ok_or(last_error)?
-            }
-            None => {
-                ConnectedTransport::ByteStream(data.host.connect_byte_stream(&endpoint.url).await?)
-            }
-        };
         if let Some(proxy) = &proxy {
+            let candidates = resolved
+                .ok_or_else(|| anyhow::anyhow!("no usable HTTP proxy address"))?;
+            let mut last_error = anyhow::anyhow!("no usable remote address");
+            let mut connection = None;
+            let remaining = connect_timeout.saturating_sub(started_at.elapsed());
+            let attempt_timeout = (remaining / (candidates.len().max(1) as u32))
+                .max(Duration::from_millis(1));
+            for (remote_addr, bind_addrs) in candidates {
+                dial.interface_connect_pending = !bind_addrs.is_empty();
+                let result = connect_resolved(
+                    data.host.clone(),
+                    transport,
+                    remote_addr,
+                    bind_addrs,
+                    data.options.tcp_bind.clone(),
+                    data.options.udp_bind.clone(),
+                );
+                let result = with_timeout_budget(
+                    "HTTP proxy TCP connect",
+                    Instant::now(),
+                    attempt_timeout,
+                    result,
+                )
+                .await;
+                dial.interface_connect_pending = false;
+                match result {
+                    Ok(connected) => {
+                        tracing::info!(%remote_addr, "HTTP proxy TCP connection established");
+                        connection = Some(connected);
+                        break;
+                    }
+                    Err(error) => last_error = error,
+                }
+            }
+            let connected = connection.ok_or(last_error)?;
             let ConnectedTransport::Tcp(socket) = connected else {
                 anyhow::bail!("upstream proxy requires a TCP transport");
             };
-            let tunnel = http_proxy::upgrade_proxy(socket, endpoint.url.clone(), proxy,
-                data.dns.as_ref(), data.options.socket_context(transport, ip_version),
-                data.protocol.as_ref()).await?;
+            let tunnel = http_proxy::upgrade_proxy(
+                socket,
+                endpoint.url.clone(),
+                proxy,
+                data.dns.as_ref(),
+                data.options.socket_context(transport, ip_version),
+                data.protocol.as_ref(),
+            )
+            .await?;
             tracing::info!(target = %endpoint.url, protocol = proxy.kind(), "upstream proxy tunnel established");
             endpoint.tunnel_prefixes.push(proxy.prefix().to_owned());
             Ok(tunnel)
+        } else if let Some(candidates) = resolved {
+            let (remote_addr, bind_addrs) = candidates
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("no usable remote address"))?;
+            dial.connect(
+                data.options.ip_transport(transport)?,
+                remote_addr,
+                bind_addrs,
+                endpoint.url.clone(),
+            )
+            .await
         } else {
-            data.protocol.upgrade_client(connected, endpoint.url).await
+            let stream = data.host.connect_byte_stream(&endpoint.url).await?;
+            data.protocol
+                .upgrade_client(ConnectedTransport::ByteStream(stream), endpoint.url)
+                .await
         }
     })
     .await
     .map_err(|error| {
-        if interface_connect_pending {
+        if dial.interface_connect_pending {
             anyhow::anyhow!("{error}; if the peer is otherwise reachable, try --bind-device false")
         } else {
             error
@@ -1349,15 +1396,31 @@ mod tests {
         };
         state.connectors.insert(peer.clone());
         assert_eq!(due(), BTreeSet::from([peer.clone()]));
-        for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+        for (base, min, max) in [
+            (1, 1, 2),
+            (2, 2, 4),
+            (4, 4, 8),
+            (8, 8, 16),
+            (16, 16, 32),
+            (32, 32, 60),
+            (60, 45, 60),
+            (60, 45, 60),
+        ] {
             finish(&peer, Err(anyhow::anyhow!("offline")));
-            if seconds == 8 {
+            let delay = {
+                let retries = state.state_lock.lock().unwrap();
+                let retry = &retries[&peer];
+                assert_eq!(retry.base_delay, tick * base);
+                retry.retry_at - time::Instant::now()
+            };
+            assert!((tick * min..=tick * max).contains(&delay));
+            if base == 8 {
                 state.connectors.insert(other.clone());
                 assert_eq!(due(), BTreeSet::from([other.clone()]));
                 finish(&other, Ok(()));
             }
             let due_peer = || take_dead_connectors_for_reconnect(&state, |url| url == &other);
-            tokio::time::advance(Duration::from_secs(seconds) - tick).await;
+            tokio::time::advance(delay - tick).await;
             assert!(due_peer().is_empty());
             tokio::time::advance(tick).await;
             assert_eq!(due_peer(), BTreeSet::from([peer.clone()]));
@@ -1366,8 +1429,33 @@ mod tests {
         let due_peer = || take_dead_connectors_for_reconnect(&state, |url| url == &other);
         assert_eq!(due_peer(), BTreeSet::from([peer.clone()]));
         finish(&peer, Err(anyhow::anyhow!("offline again")));
-        tokio::time::advance(tick).await;
+        tokio::time::advance(tick * 2).await;
         assert_eq!(due_peer(), BTreeSet::from([peer]));
+    }
+
+    #[test]
+    fn connector_is_alive_when_registered_under_its_dialed_url() {
+        let alive: Vec<Url> = vec![
+            "udp://localhost:26000".parse().unwrap(),
+            "tcp://xn--rksmrgs-5wao1o.nu:11010".parse().unwrap(),
+        ];
+        let is_alive = |url: &Url| alive.contains(url);
+
+        for configured in [
+            "udp://localhost:26000",
+            "udp://LocalHost:26000",
+            "tcp://Räksmörgås.nu:11010",
+        ] {
+            let configured: Url = configured.parse().unwrap();
+            assert!(
+                configured_or_dialed_url_is_alive(&configured, is_alive),
+                "{configured} should match its live connection"
+            );
+        }
+        for configured in ["udp://LocalHost:26001", "tcp://other.nu:11010"] {
+            let configured: Url = configured.parse().unwrap();
+            assert!(!configured_or_dialed_url_is_alive(&configured, is_alive));
+        }
     }
 
     #[test]

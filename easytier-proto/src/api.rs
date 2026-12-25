@@ -48,6 +48,14 @@ pub mod config {
     where
         T: PartialEq,
     {
+        patch_vec_by(v, patches, T::eq)
+    }
+
+    pub fn patch_vec_by<T>(
+        v: &mut Vec<T>,
+        patches: Vec<Patchable<T>>,
+        matches: impl Fn(&T, &T) -> bool,
+    ) {
         for patch in patches {
             match patch.action {
                 Some(ConfigPatchAction::Add) => {
@@ -57,7 +65,7 @@ pub mod config {
                 }
                 Some(ConfigPatchAction::Remove) => {
                     if let Some(value) = patch.value {
-                        v.retain(|x| x != &value);
+                        v.retain(|x| !matches(x, &value));
                     }
                 }
                 Some(ConfigPatchAction::Clear) => {
@@ -349,6 +357,8 @@ pub mod logger {
 }
 
 pub mod manage {
+    use std::net::SocketAddr;
+
     include!(concat!(env!("OUT_DIR"), "/api.manage.rs"));
     #[cfg(feature = "json-rpc")]
     include!(concat!(env!("OUT_DIR"), "/api.manage.serde.rs"));
@@ -362,6 +372,22 @@ pub mod manage {
                 .field("port", &self.port)
                 .field("headers", &"<redacted>")
                 .finish()
+        }
+    }
+
+    impl PortForwardConfig {
+        pub fn socket_addrs(&self) -> Option<(SocketAddr, SocketAddr)> {
+            fn endpoint(ip: &str, port: u32) -> Option<SocketAddr> {
+                if ip.starts_with('[') {
+                    return format!("{ip}:{port}").parse().ok();
+                }
+                Some(SocketAddr::new(ip.parse().ok()?, port.try_into().ok()?))
+            }
+
+            Some((
+                endpoint(&self.bind_ip, self.bind_port)?,
+                endpoint(&self.dst_ip, self.dst_port)?,
+            ))
         }
     }
 
