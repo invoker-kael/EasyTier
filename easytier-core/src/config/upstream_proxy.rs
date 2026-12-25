@@ -44,7 +44,9 @@ impl std::fmt::Debug for UpstreamProxyConfig {
 pub fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
 impl UpstreamProxyConfig {
@@ -54,48 +56,104 @@ impl UpstreamProxyConfig {
 
     fn validate_protocol(&self) -> anyhow::Result<()> {
         let kind = self.kind();
-        ensure!(matches!(kind, "http" | "https" | "socks5" | "socks4" | "socks4a"), "unsupported upstream proxy protocol");
+        ensure!(
+            matches!(kind, "http" | "https" | "socks5" | "socks4" | "socks4a"),
+            "unsupported upstream proxy protocol"
+        );
         let http = matches!(kind, "http" | "https");
         let socks4 = matches!(kind, "socks4" | "socks4a");
-        ensure!(http || self.headers.is_empty(), "custom headers require HTTP or HTTPS proxy");
-        ensure!(!socks4 || (self.username.is_none() && self.password.is_none()), "SOCKS4 uses user_id, not username/password");
-        ensure!(socks4 || self.user_id.is_none(), "user_id requires SOCKS4 or SOCKS4a");
-        ensure!(kind == "https" || (self.tls_server_name.is_none() && !self.allow_insecure.unwrap_or(false)), "TLS options require HTTPS proxy");
+        ensure!(
+            http || self.headers.is_empty(),
+            "custom headers require HTTP or HTTPS proxy"
+        );
+        ensure!(
+            !socks4 || (self.username.is_none() && self.password.is_none()),
+            "SOCKS4 uses user_id, not username/password"
+        );
+        ensure!(
+            socks4 || self.user_id.is_none(),
+            "user_id requires SOCKS4 or SOCKS4a"
+        );
+        ensure!(
+            kind == "https"
+                || (self.tls_server_name.is_none() && !self.allow_insecure.unwrap_or(false)),
+            "TLS options require HTTPS proxy"
+        );
         if let Some(name) = &self.tls_server_name {
-            ensure!(!name.is_empty() && name.len() <= 253 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b)), "invalid TLS server name");
+            ensure!(
+                !name.is_empty()
+                    && name.len() <= 253
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b)),
+                "invalid TLS server name"
+            );
         }
         if let Some(id) = &self.user_id {
-            ensure!(id.len() <= 255 && !id.as_bytes().contains(&0), "invalid SOCKS4 user ID");
+            ensure!(
+                id.len() <= 255 && !id.as_bytes().contains(&0),
+                "invalid SOCKS4 user ID"
+            );
         }
         match (&self.username, &self.password) {
             (None, None) => (),
             (Some(user), Some(pass)) => {
-                ensure!(!user.is_empty() && !pass.is_empty() && user.len() <= 255 && pass.len() <= 255, "invalid proxy authentication credentials");
+                ensure!(
+                    !user.is_empty() && !pass.is_empty() && user.len() <= 255 && pass.len() <= 255,
+                    "invalid proxy authentication credentials"
+                );
                 if http {
-                    ensure!(!user.contains(':') && !user.chars().any(char::is_control) && !pass.chars().any(char::is_control), "invalid HTTP Basic credentials");
-                    ensure!(!self.headers.keys().any(|key| key.eq_ignore_ascii_case("Proxy-Authorization")), "duplicate proxy authentication configuration");
+                    ensure!(
+                        !user.contains(':')
+                            && !user.chars().any(char::is_control)
+                            && !pass.chars().any(char::is_control),
+                        "invalid HTTP Basic credentials"
+                    );
+                    ensure!(
+                        !self
+                            .headers
+                            .keys()
+                            .any(|key| key.eq_ignore_ascii_case("Proxy-Authorization")),
+                        "duplicate proxy authentication configuration"
+                    );
                 }
             }
             _ => anyhow::bail!("proxy authentication requires both username and password"),
         }
         #[cfg(not(feature = "endpoint-discovery"))]
-        ensure!(kind != "https", "HTTPS proxy support is disabled in this build");
+        ensure!(
+            kind != "https",
+            "HTTPS proxy support is disabled in this build"
+        );
         Ok(())
     }
 
     pub fn url(&self) -> anyhow::Result<Url> {
-        ensure!(valid_profile_name(&self.name), "invalid upstream proxy name");
-        ensure!((1..=65535).contains(&self.port), "invalid upstream proxy port");
+        ensure!(
+            valid_profile_name(&self.name),
+            "invalid upstream proxy name"
+        );
+        ensure!(
+            (1..=65535).contains(&self.port),
+            "invalid upstream proxy port"
+        );
         ensure!(
             !self.server.is_empty()
-                && self.server.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)),
+                && self
+                    .server
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)),
             "invalid upstream proxy server"
         );
         let url = Url::parse(&format!("http://{}:{}", self.server, self.port))
             .context("invalid upstream proxy endpoint")?;
         ensure!(
-            url.host().is_some() && url.username().is_empty() && url.password().is_none()
-                && url.path() == "/" && url.query().is_none() && url.fragment().is_none()
+            url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
                 && url.port_or_known_default() == Some(self.port as u16),
             "invalid upstream proxy endpoint"
         );
@@ -111,7 +169,9 @@ fn validate_host_header(value: &str) -> anyhow::Result<()> {
     ensure!(
         !value.is_empty()
             && value.len() <= 512
-            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)),
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)),
         "invalid proxy Host header"
     );
     let url = Url::parse(&format!("http://{value}/"))
@@ -139,17 +199,29 @@ pub fn validate_headers(headers: &BTreeMap<String, String>) -> anyhow::Result<()
     for (name, value) in headers {
         ensure!(
             !name.is_empty()
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&b)),
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&b)),
             "invalid proxy header name"
         );
         let lower = name.to_ascii_lowercase();
         ensure!(names.insert(lower.clone()), "duplicate proxy header name");
         ensure!(
-            !matches!(lower.as_str(), "content-length" | "transfer-encoding" | "trailer" | "upgrade" | "expect" | "connection"),
+            !matches!(
+                lower.as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "trailer"
+                    | "upgrade"
+                    | "expect"
+                    | "connection"
+            ),
             "reserved CONNECT framing header"
         );
         ensure!(
-            value.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)),
+            value
+                .bytes()
+                .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)),
             "invalid proxy header value"
         );
         if lower == "host" {
@@ -165,7 +237,10 @@ pub fn validate_profiles(profiles: &[UpstreamProxyConfig]) -> anyhow::Result<()>
     let mut names = BTreeSet::new();
     for profile in profiles {
         profile.url()?;
-        ensure!(names.insert(&profile.name), "duplicate upstream proxy profile name");
+        ensure!(
+            names.insert(&profile.name),
+            "duplicate upstream proxy profile name"
+        );
     }
     Ok(())
 }

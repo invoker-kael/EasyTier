@@ -231,7 +231,10 @@ where
             );
         }
 
-        let dial_url = proxy.as_ref().map(|proxy| &proxy.url).unwrap_or(&endpoint.url);
+        let dial_url = proxy
+            .as_ref()
+            .map(|proxy| &proxy.url)
+            .unwrap_or(&endpoint.url);
         let transport = ManualTransport::from_url(&endpoint.url)?;
         let tunnel = if let Some(proxy) = &proxy {
             let started_at = Instant::now();
@@ -252,8 +255,8 @@ where
             addrs.dedup();
             let mut last_error = anyhow::anyhow!("no usable HTTP proxy address");
             let mut connection = None;
-            let attempt_timeout = (timeout / (addrs.len().max(1) as u32))
-                .max(Duration::from_millis(1));
+            let attempt_timeout =
+                (timeout / (addrs.len().max(1) as u32)).max(Duration::from_millis(1));
             for addr in addrs {
                 match with_timeout_budget(
                     "HTTP proxy TCP connect",
@@ -398,9 +401,7 @@ impl ManualConnectorOptions {
         url: &Url,
         protocol: &dyn ClientProtocolUpgrader<TcpSocket>,
     ) -> Duration {
-        if is_manual_endpoint_scheme(url.scheme())
-            || http_proxy::has_proxy(url).unwrap_or(false)
-        {
+        if is_manual_endpoint_scheme(url.scheme()) || http_proxy::has_proxy(url).unwrap_or(false) {
             self.endpoint_discovery_timeout
         } else {
             protocol
@@ -959,7 +960,10 @@ where
     if proxy.is_some() && requested_url.scheme() != "tcp" {
         anyhow::bail!("HTTP proxy must be explicitly configured on a TCP peer");
     }
-    let dial_url = proxy.as_ref().map(|proxy| &proxy.url).unwrap_or(&endpoint.url);
+    let dial_url = proxy
+        .as_ref()
+        .map(|proxy| &proxy.url)
+        .unwrap_or(&endpoint.url);
     let uses_external_tunnel =
         proxy.is_none() && data.host.supports_external_tunnel(endpoint.url.scheme());
     if endpoint.url.scheme() != "ring"
@@ -993,15 +997,17 @@ where
                     )
                     .await?
                 } else {
-                    vec![resolve_remote_addr(
-                        peer_manager.as_ref(),
-                        data.host.as_ref(),
-                        data.dns.as_ref(),
-                        dial_url,
-                        manual_default_port(dial_url),
-                        context,
-                    )
-                    .await?]
+                    vec![
+                        resolve_remote_addr(
+                            peer_manager.as_ref(),
+                            data.host.as_ref(),
+                            data.dns.as_ref(),
+                            dial_url,
+                            manual_default_port(dial_url),
+                            context,
+                        )
+                        .await?,
+                    ]
                 };
                 let mut candidates = Vec::new();
                 for remote_addr in remote_addrs {
@@ -1682,12 +1688,22 @@ mod tests {
         assert!(resolver.queries.lock().unwrap().is_empty());
         let proxy = "http://proxy.example:443/".parse().unwrap();
         let v4 = resolve_url_addrs(
-            &proxy, 80, SocketContext::default().with_ip_version(IpVersion::V4), &resolver,
-        ).await.unwrap();
+            &proxy,
+            80,
+            SocketContext::default().with_ip_version(IpVersion::V4),
+            &resolver,
+        )
+        .await
+        .unwrap();
         assert_eq!(v4, vec!["192.0.2.1:443".parse::<SocketAddr>().unwrap()]);
         let v6 = resolve_url_addrs(
-            &proxy, 80, SocketContext::default().with_ip_version(IpVersion::V6), &resolver,
-        ).await.unwrap();
+            &proxy,
+            80,
+            SocketContext::default().with_ip_version(IpVersion::V6),
+            &resolver,
+        )
+        .await
+        .unwrap();
         assert_eq!(v6, vec!["[2001:db8::1]:443".parse::<SocketAddr>().unwrap()]);
     }
 
