@@ -11,6 +11,8 @@ on:
   push:
     branches:
       - custom
+    paths-ignore:
+      - '**.md'
 
 permissions:
   contents: write
@@ -20,7 +22,7 @@ env:
 
 jobs:
   meta:
-    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release]') }}
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -344,7 +346,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [meta, windows-x86_64, linux-amd64, linux-gui-amd64, android]
-    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release]') }}
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v5
