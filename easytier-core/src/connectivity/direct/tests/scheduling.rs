@@ -81,6 +81,10 @@ impl DialHost {
 impl VirtualTcpSocketFactory for DialHost {
     type Socket = TestTcpSocket;
 
+    fn supports_tcp_purpose(&self, purpose: TcpSocketPurpose) -> bool {
+        purpose != TcpSocketPurpose::FakeTcp
+    }
+
     async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
         self.dial(options.remote_addr).await?;
         Ok(TestTcpSocket(tokio::io::duplex(1024).0))
@@ -278,6 +282,22 @@ fn start(
 async fn stop(data: &DirectConnectorData<DialHost>, protocol: &PeerProtocol) {
     data.peer_manager.clear_resources().await;
     protocol.remote.clear_resources().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn listeners_the_host_cannot_dial_are_skipped() {
+    let (data, protocol, attempts) = connector(DialResult::Success, DialResult::Success);
+    let ip_list = GetIpListResponse {
+        listeners: vec![Url::parse("faketcp://0.0.0.0:11013").unwrap().into()],
+        ..ip_list()
+    };
+
+    data.try_direct_connect_with_ip_list(protocol.remote.my_peer_id(), ip_list)
+        .await
+        .unwrap_err();
+
+    assert!(attempts.is_empty());
+    stop(&data, &protocol).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -807,4 +827,30 @@ async fn interface_priority_stays_within_the_default_protocol_group() {
         assert!(attempts.try_recv().is_err());
         stop(&data, &protocol).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unparsable_listener_urls_are_skipped() {
+    let (data, protocol, mut attempts) = connector(DialResult::Success, DialResult::Success);
+    let peer_id = protocol.remote.my_peer_id();
+    let invalid = crate::proto::common::Url {
+        url: "not a url".to_owned(),
+    };
+
+    let mut list = ip_list();
+    list.listeners = vec![invalid.clone()];
+    assert!(
+        data.try_direct_connect_with_ip_list(peer_id, list)
+            .await
+            .is_err()
+    );
+    assert!(attempts.try_recv().is_err());
+
+    let mut list = ip_list();
+    list.listeners.insert(0, invalid);
+    data.try_direct_connect_with_ip_list(peer_id, list)
+        .await
+        .unwrap();
+    assert!(data.peer_manager.has_directly_connected_conn(peer_id));
+    stop(&data, &protocol).await;
 }

@@ -161,10 +161,11 @@ impl PeerMap {
 
     pub fn has_peer(&self, peer_id: PeerId) -> bool {
         peer_id == self.my_peer_id
-            || self
-                .peer_map
-                .get(&peer_id)
-                .is_some_and(|peer| peer.announced.load(Ordering::Acquire))
+            || self.peer_map.get(&peer_id).is_some_and(|peer| {
+                // PeerConnAdded can trigger routing before the first PeerAdded.
+                // Only an admitted connection makes a pending peer reachable.
+                peer.announced.load(Ordering::Acquire) || peer.has_live_conns()
+            })
     }
 
     pub(crate) fn has_direct_attached_peer(&self, peer_id: PeerId) -> bool {
@@ -613,6 +614,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_live_adjacency_can_forward_before_peer_added() {
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = PeerMap::new(sender, Arc::new(PeerEvents::default()), 1);
+        peers.add_route(Arc::new(TestRelayRoute(None))).await;
+        let peer = peers.begin_admission(2);
+        assert!(peers.list_peers_with_conn().await.is_empty());
+        assert!(peers.need_relay_by_foreign_network(2).await.unwrap());
+
+        // Stop after PeerConnAdded, before add_new_peer_conn emits PeerAdded.
+        let (client, _server) = connection_pair().await;
+        peer.add_peer_conn(client).await.unwrap();
+        assert_eq!(peers.list_peers_with_conn().await, [2]);
+        assert_eq!(
+            peers.get_gateway_peer_id(2, NextHopPolicy::LeastHop).await,
+            Some(2)
+        );
+        assert!(!peers.need_relay_by_foreign_network(2).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn concurrent_dials_emit_once_and_closing_one_conn_keeps_peer_alive() {
         let events = Arc::new(PeerEvents::default());
         let (sender, _receiver) = create_packet_recv_chan();
@@ -647,6 +668,35 @@ mod tests {
         let remaining = peer.get_directly_connections();
         assert_eq!(remaining.len(), 1);
         assert!(remaining.contains(&id2));
+    }
+
+    #[tokio::test]
+    async fn public_adjacency_tracks_live_connections_before_cleanup() {
+        let (sender, _receiver) = create_packet_recv_chan();
+        let client = ForeignNetworkClient::new(Arc::new(PeerEvents::default()), sender, 1);
+        let peers = client.get_peer_map();
+        let (a, _server_a) = connection_pair().await;
+        let (b, _server_b) = connection_pair().await;
+        let (a_id, b_id) = (a.get_conn_id(), b.get_conn_id());
+        client.add_new_peer_conn(a).await.unwrap();
+        client.add_new_peer_conn(b).await.unwrap();
+        let peer = peers.get_peer_by_id(2).unwrap();
+        peer.close_peer_conn(&a_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer.get_directly_connections().contains(&a_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.list_public_peers().await, vec![2]);
+        close_last_connection(&peer, b_id).await;
+        assert!(peers.has_peer(2));
+        assert!(client.list_public_peers().await.is_empty());
+        let (c, _server_c) = connection_pair().await;
+        client.add_new_peer_conn(c).await.unwrap();
+        assert_eq!(client.list_public_peers().await, vec![2]);
+        assert!(Arc::ptr_eq(&peer, &peers.get_peer_by_id(2).unwrap()));
     }
 
     #[tokio::test]

@@ -425,15 +425,19 @@ where
     ) -> anyhow::Result<()> {
         let mut available_listeners = ip_list
             .listeners
-            .clone()
-            .into_iter()
-            .map(Into::<Url>::into)
+            .iter()
+            .filter_map(|listener| Url::try_from(listener).ok())
             .filter(|listener| listener.scheme() != "ring")
             .filter(|listener| {
                 mapped_listener_port(listener).is_some() && listener.host().is_some()
             })
             .filter(|listener| {
                 self.options.enable_ipv6 || !matches!(listener.host(), Some(Host::Ipv6(_)))
+            })
+            // Do not spend retries on a transport this host cannot dial.
+            .filter(|listener| match DirectTransport::from_url(listener) {
+                Ok(DirectTransport::Tcp(purpose)) => self.host.supports_tcp_purpose(purpose),
+                _ => true,
             })
             .collect::<Vec<_>>();
 
